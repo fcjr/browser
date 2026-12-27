@@ -833,6 +833,14 @@ mod tests {
             let files = Files::from([("manifest.json".into(), manifest.to_string().into_bytes())]);
             assert!(Package::read(zipped(&files).unwrap()).is_err());
         }
+        let manifest = json!({"manifest_version": 3, "name": "a", "version": "1"});
+        for name in ["../a.js", "..\\a.js", "b\\..\\..\\a.js"] {
+            let files = Files::from([
+                ("manifest.json".into(), manifest.to_string().into_bytes()),
+                (name.into(), Vec::new()),
+            ]);
+            assert!(Package::read(zipped(&files).unwrap()).is_err(), "{name}");
+        }
         assert_eq!(resolve("a/b", "../../c.js").as_deref(), Some("c.js"));
         assert_eq!(resolve("a", "../../c.js"), None);
     }
