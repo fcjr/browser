@@ -1,0 +1,20 @@
+--- a/libcef/browser/osr/render_widget_host_view_osr.cc
++++ b/libcef/browser/osr/render_widget_host_view_osr.cc
+@@ -422,6 +422,17 @@
+ 
+   is_showing_ = true;
+ 
++#if BUILDFLAG(IS_MAC)
++  // A speculative widget can receive its CAContext before a navigation
++  // commits. Viz then updates that context in place and may not send another
++  // ID until resize. Only publish it once this view is actually showing.
++  if (layer_widget_) {
++    if (const auto* params = layer_widget_->GetCALayerParams()) {
++      AcceleratedWidgetCALayerParamsUpdated(params->CloneWithoutFence());
++    }
++  }
++#endif
++
+   // If the viz::LocalSurfaceId is invalid, we may have been evicted,
+   // and no other visual properties have since been changed. Allocate a new id.
+   const bool needs_surface_id = !GetLocalSurfaceId().is_valid();

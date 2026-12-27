@@ -1,0 +1,9 @@
+[env]
+CEF_PATH = { value = "deps/cef", relative = true }
+CMAKE_aarch64_apple_darwin = { value = "scripts/cmake", relative = true }
+CMAKE_x86_64_apple_darwin = { value = "scripts/cmake", relative = true }
+
+[alias]
+dev = "run --quiet --package xtask --"
+mv2 = "run --quiet --locked --package xtask -- --mv2"
+ublock = "run --quiet --locked --package xtask -- --ublock"

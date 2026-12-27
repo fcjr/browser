@@ -1,0 +1,146 @@
+--- a/libcef/browser/osr/web_contents_view_osr.cc
++++ b/libcef/browser/osr/web_contents_view_osr.cc
+@@ -137,7 +137,7 @@
+   }
+ 
+   if (auto browser = GetBrowser()) {
+-    browser->ShowContextMenu(params);
++    browser->ShowContextMenu(params, &render_frame_host);
+   }
+ }
+ 
+--- a/libcef/browser/alloy/alloy_browser_host_impl.h
++++ b/libcef/browser/alloy/alloy_browser_host_impl.h
+@@ -153,7 +153,8 @@
+ 
+   void OnSetFocus(cef_focus_source_t source) override;
+ 
+-  bool ShowContextMenu(const content::ContextMenuParams& params);
++  bool ShowContextMenu(const content::ContextMenuParams& params,
++                       content::RenderFrameHost* source_frame = nullptr);
+ 
+   enum DestructionState {
+     DESTRUCTION_STATE_NONE = 0,
+--- a/libcef/browser/alloy/alloy_browser_host_impl.cc
++++ b/libcef/browser/alloy/alloy_browser_host_impl.cc
+@@ -1080,13 +1080,15 @@
+ }
+ 
+ bool AlloyBrowserHostImpl::ShowContextMenu(
+-    const content::ContextMenuParams& params) {
++    const content::ContextMenuParams& params,
++    content::RenderFrameHost* source_frame) {
+   CEF_REQUIRE_UIT();
+   if (!menu_manager_.get() && platform_delegate_) {
+     menu_manager_ = std::make_unique<CefMenuManager>(
+         this, platform_delegate_->CreateMenuRunner());
+   }
+-  return menu_manager_->CreateContextMenu(params);
++  return menu_manager_->CreateContextMenu(params, /*query_spellcheck=*/true,
++                                          source_frame);
+ }
+ 
+ void AlloyBrowserHostImpl::UpdatePreferredSize(content::WebContents* source,
+--- a/libcef/browser/menu_manager.h
++++ b/libcef/browser/menu_manager.h
+@@ -11,6 +11,7 @@
+ #include "cef/libcef/browser/menu_model_impl.h"
+ #include "cef/libcef/browser/menu_runner.h"
+ #include "content/public/browser/context_menu_params.h"
++#include "content/public/browser/weak_document_ptr.h"
+ #include "content/public/browser/web_contents_observer.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -44,7 +45,8 @@
+ 
+   // Create the context menu.
+   bool CreateContextMenu(const content::ContextMenuParams& params,
+-                         bool query_spellcheck = true);
++                         bool query_spellcheck = true,
++                         content::RenderFrameHost* source_frame = nullptr);
+   void CancelContextMenu();
+ 
+  private:
+@@ -80,6 +82,7 @@
+ 
+   CefRefPtr<CefMenuModelImpl> model_;
+   content::ContextMenuParams params_;
++  content::WeakDocumentPtr source_document_;
+ 
+   // Not owned by this class.
+   raw_ptr<CefRunContextMenuCallback> custom_menu_callback_ = nullptr;
+--- a/libcef/browser/menu_manager.cc
++++ b/libcef/browser/menu_manager.cc
+@@ -15,7 +15,10 @@
+ #include "cef/libcef/browser/menu_runner.h"
+ #include "cef/libcef/browser/thread_util.h"
+ #include "cef/libcef/common/app_manager.h"
++#include "chrome/browser/devtools/devtools_window.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/grit/generated_resources.h"
++#include "content/public/browser/devtools_agent_host.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/render_widget_host_view.h"
+@@ -128,7 +131,8 @@
+ }
+ 
+ bool CefMenuManager::CreateContextMenu(const content::ContextMenuParams& params,
+-                                       bool query_spellcheck) {
++                                       bool query_spellcheck,
++                                       content::RenderFrameHost* source_frame) {
+   // The renderer may send the "show context menu" message multiple times, one
+   // for each right click mouse event it receives. Normally, this doesn't happen
+   // because mouse events are not forwarded once the context menu is showing.
+@@ -140,6 +144,12 @@
+     return true;
+   }
+ 
++  // The OSR view knows the actual source frame, including cross-process
++  // subframes. Preserve it through the asynchronous spellcheck callback.
++  if (query_spellcheck) {
++    source_document_ = source_frame ? source_frame->GetWeakDocumentPtr()
++                                    : content::WeakDocumentPtr();
++  }
+   params_ = params;
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -164,6 +174,17 @@
+   // Create the default menu model.
+   CreateDefaultModel();
+ 
++  // Reserve the first embedder command for Rune's docked inspector.
++  if (source_document_.AsRenderFrameHostIfValid() &&
++      DevToolsWindow::AllowDevToolsFor(
++          Profile::FromBrowserContext(web_contents()->GetBrowserContext()),
++          web_contents())) {
++    if (model_->GetCount()) {
++      model_->AddSeparator();
++    }
++    model_->AddItem(MENU_ID_USER_FIRST, GetLabel(IDS_CONTENT_CONTEXT_INSPECTELEMENT));
++  }
++
+   bool custom_menu = false;
+   DCHECK(!custom_menu_callback_);
+ 
+@@ -240,6 +261,20 @@
+ void CefMenuManager::ExecuteCommand(CefRefPtr<CefMenuModelImpl> source,
+                                     int command_id,
+                                     cef_event_flags_t event_flags) {
++  if (command_id == MENU_ID_USER_FIRST) {
++    auto* frame = source_document_.AsRenderFrameHostIfValid();
++    if (!frame || !frame->IsActive() ||
++        !DevToolsWindow::AllowDevToolsFor(
++            Profile::FromBrowserContext(web_contents()->GetBrowserContext()),
++            web_contents())) {
++      return;
++    }
++    // Match Chrome's hit test before Rune opens the pane and resizes the
++    // page. Blink also retains the node for a newly attached inspector.
++    content::DevToolsAgentHost::GetOrCreateForTab(web_contents())
++        ->InspectElement(frame, params_.x, params_.y);
++  }
++
+   // Give the client a chance to handle the command.
+   CefRefPtr<CefClient> client = browser_->GetClient();
+   if (client.get()) {

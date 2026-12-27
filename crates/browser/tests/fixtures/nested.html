@@ -1,0 +1,8 @@
+<!doctype html>
+<style>body {margin:0} iframe {border:0}</style>
+<iframe srcdoc="<!doctype html><body><i>edit</i><script>
+document.designMode='on';
+document.onclick = () => getSelection().collapse(document.querySelector('i').firstChild, 4);
+setInterval(() => parent.postMessage(document.querySelector('i')?.textContent, '*'), 50);
+</script>"></iframe>
+<script>onmessage = e => parent.postMessage(e.data, "*")</script>

@@ -1,0 +1,165 @@
+--- a/cc/raster/gpu_raster_buffer_provider.cc
++++ b/cc/raster/gpu_raster_buffer_provider.cc
+@@ -22,6 +22,7 @@
+ #include "cc/base/histograms.h"
+ #include "cc/paint/display_item_list.h"
+ #include "cc/paint/paint_canvas.h"
++#include "cc/paint/paint_op_buffer_iterator.h"
+ #include "cc/paint/paint_recorder.h"
+ #include "cc/raster/raster_source.h"
+ #include "components/viz/client/client_resource_provider.h"
+@@ -94,6 +95,96 @@
+     SupportsBackgroundThreadPriority() const {
+   return true;
+ }
++
++namespace {
++BASE_FEATURE(kBrowserReuseShapeRaster, base::FEATURE_DISABLED_BY_DEFAULT);
++}  // namespace
++
++// ResourcePool often returns the previous backing of a toggle or hover layer.
++// Recognize its pixels only for a whole-layer, single solid fill. The mailbox
++// fixes format, color space and allocation size. The write token must still
++// match, so any intervening raster (including a partial update) invalidates it.
++struct GpuRasterBufferProvider::ShapeRaster {
++  gpu::Mailbox mailbox;
++  gpu::SyncToken last_write;
++  gfx::Rect tile;
++  gfx::Rect playback;
++  std::optional<gfx::Rect> bounds;
++  gfx::Size content_size;
++  gfx::AxisTransform2d transform;
++  float recording_scale;
++  SkColor4f background;
++  bool clear;
++  int samples;
++  float hdr_headroom;
++  bool lcd;
++  PaintOpType type;
++  SkRRect geometry;
++  CorePaintFlags flags;
++
++  bool operator==(const ShapeRaster&) const = default;
++
++  static std::optional<ShapeRaster> Describe(
++      ResourcePool::Backing& backing,
++      const RasterSource& source,
++      const gfx::Rect& tile,
++      const gfx::Rect& playback,
++      const gfx::AxisTransform2d& transform,
++      const RasterSource::PlaybackSettings& settings) {
++    const auto& list = *source.GetDisplayItemList();
++    if (list.num_paint_ops() != 1) {
++      return std::nullopt;
++    }
++    const gfx::Size size = source.GetContentSize(transform.scale());
++    if (size.IsEmpty() || !playback.Contains(gfx::Rect(size))) {
++      return std::nullopt;
++    }
++    const PaintOp* op = list.paint_op_buffer().begin().get();
++    if (op->GetType() == PaintOpType::kDrawRecord) {
++      const auto& ops = static_cast<const DrawRecordOp*>(op)->record.buffer();
++      if (ops.size() != 1) {
++        return std::nullopt;
++      }
++      op = ops.begin().get();
++    }
++    SkRRect geometry;
++    switch (op->GetType()) {
++      case PaintOpType::kDrawRect:
++        geometry.setRect(static_cast<const DrawRectOp*>(op)->rect);
++        break;
++      case PaintOpType::kDrawRRect:
++        geometry = static_cast<const DrawRRectOp*>(op)->rrect;
++        break;
++      case PaintOpType::kDrawOval:
++        geometry.setOval(static_cast<const DrawOvalOp*>(op)->oval);
++        break;
++      default:
++        return std::nullopt;
++    }
++    const auto& flags = static_cast<const PaintOpWithFlags*>(op)->flags;
++    if (!flags.CanConvertToCorePaintFlags() || !flags.isOpaque() ||
++        flags.getStyle() != PaintFlags::kFill_Style ||
++        flags.getBlendMode() != SkBlendMode::kSrcOver) {
++      return std::nullopt;
++    }
++    return ShapeRaster{backing.shared_image()->mailbox(),
++                       backing.mailbox_sync_token,
++                       tile,
++                       playback,
++                       list.bounds(),
++                       size,
++                       transform,
++                       source.recording_scale_factor(),
++                       source.background_color(),
++                       source.requires_clear(),
++                       settings.msaa_sample_count,
++                       settings.hdr_headroom,
++                       settings.use_lcd_text,
++                       op->GetType(),
++                       geometry,
++                       flags.ToCorePaintFlags()};
++  }
++};
+ 
+ GpuRasterBufferProvider::GpuRasterBufferProvider(
+     scoped_refptr<gpu::SharedImageInterface> sii,
+@@ -316,6 +407,28 @@
+         /*readonly=*/false);
+   }
+ 
++  std::optional<ShapeRaster> shape;
++  if (base::FeatureList::IsEnabled(kBrowserReuseShapeRaster)) {
++    shape = ShapeRaster::Describe(*backing_, *raster_source, raster_full_rect,
++                                  playback_rect, transform, playback_settings);
++    auto& recent = client_->recent_shapes_;
++    auto it = std::ranges::find(recent, backing_->shared_image()->mailbox(),
++                                &ShapeRaster::mailbox);
++    if (it != recent.end()) {
++      if (!mailbox_needs_clear && shape && shape->last_write.HasData() &&
++          *it == *shape) {
++        // Keep the wait on the display compositor and issue a fresh export
++        // token even though no draw commands are necessary.
++        TRACE_EVENT0("gpu", "GpuRasterBufferProvider::ReuseShapeRaster");
++        backing_->mailbox_sync_token =
++            gpu::RasterScopedAccess::EndAccess(std::move(ri_access));
++        it->last_write = backing_->mailbox_sync_token;
++        return;
++      }
++      recent.erase(it);
++    }
++  }
++
+   // Assume legacy MSAA if sample count is positive.
+   gpu::raster::MsaaMode msaa_mode =
+       playback_settings.msaa_sample_count > 0
+@@ -347,6 +460,15 @@
+   ri->EndRasterCHROMIUM();
+   backing_->mailbox_sync_token =
+       gpu::RasterScopedAccess::EndAccess(std::move(ri_access));
++  if (shape) {
++    auto& recent = client_->recent_shapes_;
++    constexpr size_t kMaxShapes = 8;
++    if (recent.size() == kMaxShapes) {
++      recent.erase(recent.begin());
++    }
++    shape->last_write = backing_->mailbox_sync_token;
++    recent.push_back(*shape);
++  }
+ }
+ 
+ }  // namespace cc
+--- a/cc/raster/gpu_raster_buffer_provider.h
++++ b/cc/raster/gpu_raster_buffer_provider.h
+@@ -123,6 +123,10 @@
+     const bool resource_has_previous_content_;
+   };
+ 
++  // Accessed only under the worker raster context lock. Holds no GPU resources.
++  struct ShapeRaster;
++  std::vector<ShapeRaster> recent_shapes_;
++
+   const scoped_refptr<gpu::SharedImageInterface> sii_;
+   const raw_ptr<viz::RasterContextProvider> compositor_context_provider_;
+   const raw_ptr<viz::RasterContextProvider> worker_context_provider_;

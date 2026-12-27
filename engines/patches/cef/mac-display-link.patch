@@ -1,0 +1,32 @@
+--- a/libcef/browser/osr/render_widget_host_view_osr.cc
++++ b/libcef/browser/osr/render_widget_host_view_osr.cc
+@@ -51,6 +51,9 @@
+ #include "media/capture/mojom/video_capture_buffer.mojom.h"
+ #include "ui/base/ime/text_input_flags.h"
+ #include "ui/compositor/compositor.h"
++#if BUILDFLAG(IS_MAC)
++#include "ui/display/screen.h"
++#endif
+ #include "ui/events/blink/blink_event_util.h"
+ #include "ui/events/gesture_detection/gesture_provider_config_helper.h"
+ #include "ui/events/velocity_tracker/motion_event.h"
+@@ -1931,6 +1934,19 @@
+   GetRootLayer()->SetBounds(gfx::Rect(GetViewBounds().size()));
+ 
+   if (compositor_) {
++#if BUILDFLAG(IS_MAC)
++    // A windowless view has no NSWindow to supply a display link. Follow
++    // RecyclableCompositorMac so Viz can pace BeginFrames on the display
++    // instead of falling back to the default 60 Hz timer.
++    if (use_shared_texture_ && !external_begin_frame_enabled_) {
++      if (auto* screen = display::Screen::Get()) {
++        const auto display =
++            screen->GetDisplayMatching(screen_infos_.current().rect);
++        compositor_->SetVSyncDisplayID(display.id());
++        compositor_->UpdateRefreshRate(display.display_frequency());
++      }
++    }
++#endif
+     compositor_local_surface_id_allocator_.GenerateId();
+     compositor_->SetScaleAndSize(
+         GetDeviceScaleFactor(), SizeInPixels(),

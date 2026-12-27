@@ -1,0 +1,1131 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index 4d5ed33..0b25814 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -611,6 +611,8 @@ source_set("libcef_static") {
+     "libcef/browser/chrome/extensions/chrome_extension_util.h",
+     "libcef/browser/chrome/extensions/chrome_mime_handler_view_guest_delegate_cef.cc",
+     "libcef/browser/chrome/extensions/chrome_mime_handler_view_guest_delegate_cef.h",
++    "libcef/browser/chrome/extensions/embedder_window.cc",
++    "libcef/browser/chrome/extensions/embedder_window.h",
+     "libcef/browser/chrome/views/browser_platform_delegate_chrome_child_window.cc",
+     "libcef/browser/chrome/views/browser_platform_delegate_chrome_child_window.h",
+     "libcef/browser/chrome/views/browser_platform_delegate_chrome_views.cc",
+diff --git a/libcef/browser/alloy/alloy_browser_host_impl.cc b/libcef/browser/alloy/alloy_browser_host_impl.cc
+index 078c50a..a4f6be8 100644
+--- a/libcef/browser/alloy/alloy_browser_host_impl.cc
++++ b/libcef/browser/alloy/alloy_browser_host_impl.cc
+@@ -3,6 +3,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "cef/libcef/browser/chrome/extensions/embedder_window.h"
+ #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
+ 
+ #include <memory>
+@@ -218,10 +219,16 @@ CefRefPtr<AlloyBrowserHostImpl> AlloyBrowserHostImpl::Create(
+   auto request_context_impl =
+       static_cast<CefRequestContextImpl*>(create_params.request_context.get());
+ 
+-  CefRefPtr<AlloyBrowserHostImpl> browser =
+-      CreateInternal(create_params.settings, create_params.client, web_contents,
+-                     own_web_contents, info, /*opener=*/nullptr,
+-                     request_context_impl, std::move(platform_delegate));
++  CefRefPtr<AlloyBrowserHostImpl> browser;
++  {
++    cef::ScopedExtensionPopup popup(
++        create_params.extra_info &&
++        create_params.extra_info->HasKey("browser.extension_popup"));
++    browser = CreateInternal(create_params.settings, create_params.client,
++                             web_contents, own_web_contents, info,
++                             /*opener=*/nullptr, request_context_impl,
++                             std::move(platform_delegate));
++  }
+   if (!browser) {
+     return nullptr;
+   }
+diff --git a/libcef/browser/alloy/alloy_tab_interface.cc b/libcef/browser/alloy/alloy_tab_interface.cc
+index 5e1f5e1..00b7212 100644
+--- a/libcef/browser/alloy/alloy_tab_interface.cc
++++ b/libcef/browser/alloy/alloy_tab_interface.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/notreached.h"
+ #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
++#include "cef/libcef/browser/chrome/extensions/embedder_window.h"
+ #include "chrome/browser/history/history_tab_helper.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/sessions/session_tab_helper_factory.h"
+@@ -55,6 +56,10 @@ content::WebContents* AlloyTabInterface::GetContents() const {
+   return web_contents();
+ }
+ 
++bool AlloyTabInterface::IsActivated() const {
++  return cef::EmbedderWindow::IsActiveTab(GetContents());
++}
++
+ void AlloyTabInterface::LoadIfNeeded() {
+   if (GetContents()->GetController().NeedsReload()) {
+     GetContents()->GetController().LoadIfNecessary();
+diff --git a/libcef/browser/alloy/alloy_tab_interface.h b/libcef/browser/alloy/alloy_tab_interface.h
+index 6199e7b..63eb35d 100644
+--- a/libcef/browser/alloy/alloy_tab_interface.h
++++ b/libcef/browser/alloy/alloy_tab_interface.h
+@@ -35,13 +35,13 @@ class AlloyTabInterface
+   void Close() override;
+   base::CallbackListSubscription RegisterWillDiscardContents(
+       WillDiscardContentsCallback callback) override;
+-  bool IsActivated() const override { return true; }
++  bool IsActivated() const override;
+   base::CallbackListSubscription RegisterDidActivate(
+       DidActivateCallback callback) override;
+   base::CallbackListSubscription RegisterWillDeactivate(
+       WillDeactivateCallback callback) override;
+   bool IsVisible() const override { return true; }
+-  bool IsSelected() const override { return true; }
++  bool IsSelected() const override { return IsActivated(); }
+   base::CallbackListSubscription RegisterDidBecomeVisible(
+       DidBecomeVisibleCallback callback) override;
+   base::CallbackListSubscription RegisterWillBecomeHidden(
+diff --git a/libcef/browser/alloy/browser_platform_delegate_alloy.cc b/libcef/browser/alloy/browser_platform_delegate_alloy.cc
+index 70fff36..b941283 100644
+--- a/libcef/browser/alloy/browser_platform_delegate_alloy.cc
++++ b/libcef/browser/alloy/browser_platform_delegate_alloy.cc
+@@ -10,6 +10,7 @@
+ #include "base/supports_user_data.h"
+ #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
+ #include "cef/libcef/browser/alloy/alloy_tab_interface.h"
++#include "cef/libcef/browser/chrome/extensions/embedder_window.h"
+ #include "components/performance_manager/embedder/performance_manager_registry.h"
+ #include "content/browser/renderer_host/render_widget_host_impl.h"
+ #include "content/public/browser/render_view_host.h"
+@@ -196,5 +197,8 @@ void CefBrowserPlatformDelegateAlloy::AttachHelpers(
+ 
+   // Adopt the WebContents now, so all observers are in place, as the network
+   // requests for its initial navigation will start immediately.
++  if (cef::ScopedExtensionPopup::Attach(web_contents)) {
++    return;
++  }
+   AlloyTabInterface::CreateForWebContents(web_contents);
+ }
+diff --git a/libcef/browser/chrome/extensions/embedder_window.cc b/libcef/browser/chrome/extensions/embedder_window.cc
+new file mode 100644
+index 0000000..6643c1e
+--- /dev/null
++++ b/libcef/browser/chrome/extensions/embedder_window.cc
+@@ -0,0 +1,831 @@
++#include "cef/libcef/browser/chrome/extensions/embedder_window.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/base64.h"
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/no_destructor.h"
++#include "base/scoped_observation.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/threading/thread_restrictions.h"
++#include "cef/include/internal/cef_export.h"
++#include "cef/libcef/browser/browser_host_base.h"
++#include "cef/libcef/browser/menu_model_impl.h"
++#include "cef/libcef/browser/request_context_impl.h"
++#include "chrome/browser/extensions/api/tabs/tabs_event_router.h"
++#include "chrome/browser/extensions/api/tabs/tabs_windows_api.h"
++#include "chrome/browser/extensions/chrome_extension_web_contents_observer.h"
++#include "chrome/browser/extensions/context_menu_helpers.h"
++#include "chrome/browser/extensions/context_menu_matcher.h"
++#include "chrome/browser/extensions/extension_action_dispatcher.h"
++#include "chrome/browser/extensions/extension_action_runner.h"
++#include "chrome/browser/extensions/extension_tab_util.h"
++#include "chrome/browser/extensions/menu_manager.h"
++#include "chrome/browser/extensions/window_controller_list.h"
++#include "chrome/browser/favicon/favicon_utils.h"
++#include "chrome/browser/profiles/profile.h"
++#include "components/sessions/content/session_tab_helper.h"
++#include "content/public/browser/context_menu_params.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "extensions/browser/extension_action.h"
++#include "extensions/browser/extension_action_icon_factory.h"
++#include "extensions/browser/extension_action_manager.h"
++#include "extensions/browser/extension_install_prompt_client.h"
++#include "extensions/browser/extension_registrar.h"
++#include "extensions/browser/extension_registry.h"
++#include "extensions/browser/extension_registry_observer.h"
++#include "extensions/browser/extension_system.h"
++#include "extensions/browser/uninstall_reason.h"
++#include "extensions/browser/unpacked_installer.h"
++#include "extensions/browser/view_type_utils.h"
++#include "extensions/common/extension.h"
++#include "extensions/common/mojom/view_type.mojom.h"
++#include "extensions/common/permissions/permission_message_provider.h"
++#include "extensions/common/permissions/permission_set.h"
++#include "skia/ext/image_operations.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/base/base_window.h"
++#include "ui/base/mojom/window_show_state.mojom.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/gfx/image/image_skia_rep.h"
++
++namespace cef {
++
++namespace {
++
++EmbedderWindow* g_window = nullptr;
++
++using Sink = void (*)(const char* json, size_t length);
++Sink g_sink = nullptr;
++
++void Emit(base::DictValue message) {
++  std::string json;
++  if (g_sink && base::JSONWriter::Write(message, &json)) {
++    g_sink(json.data(), json.size());
++  }
++}
++
++int BrowserId(const content::WebContents* contents) {
++  auto browser = CefBrowserHostBase::GetBrowserForContents(contents);
++  return browser ? browser->GetIdentifier() : 0;
++}
++
++content::WebContents* ContentsOf(const base::DictValue& message) {
++  auto browser = CefBrowserHostBase::GetBrowserForBrowserId(
++      message.FindInt("browser").value_or(0));
++  return browser ? browser->GetWebContents() : nullptr;
++}
++
++}  // namespace
++
++// The window ---------------------------------------------------------------
++
++// Extensions only read this. The embedder owns the real window.
++class EmbedderWindow::NativeWindow final : public ui::BaseWindow {
++ public:
++  bool IsActive() const override { return true; }
++  bool IsMaximized() const override { return false; }
++  bool IsMinimized() const override { return false; }
++  bool IsFullscreen() const override { return false; }
++  gfx::NativeWindow GetNativeWindow() const override {
++    return gfx::NativeWindow();
++  }
++  gfx::Rect GetRestoredBounds() const override { return GetBounds(); }
++  ui::mojom::WindowShowState GetRestoredState() const override {
++    return ui::mojom::WindowShowState::kNormal;
++  }
++  gfx::Rect GetBounds() const override {
++    auto* tab = g_window ? g_window->GetActiveTab() : nullptr;
++    return tab ? tab->GetContainerBounds() : gfx::Rect();
++  }
++  void Show() override {}
++  void Hide() override {}
++  bool IsVisible() const override { return true; }
++  void ShowInactive() override {}
++  void Close() override {}
++  void Activate() override {}
++  void Deactivate() override {}
++  void Maximize() override {}
++  void Minimize() override {}
++  void Restore() override {}
++  void SetBounds(const gfx::Rect& bounds) override {}
++  void FlashFrame(bool flash) override {}
++  ui::ZOrderLevel GetZOrderLevel() const override {
++    return ui::ZOrderLevel::kNormal;
++  }
++  void SetZOrderLevel(ui::ZOrderLevel order) override {}
++};
++
++class EmbedderWindow::Tab : public content::WebContentsObserver {
++ public:
++  Tab(EmbedderWindow& window, content::WebContents* contents)
++      : content::WebContentsObserver(contents), window_(window) {}
++
++  void WebContentsDestroyed() override {
++    // Deletes this.
++    window_->Remove(web_contents());
++  }
++
++ private:
++  const raw_ref<EmbedderWindow> window_;
++};
++
++EmbedderWindow::EmbedderWindow(std::unique_ptr<NativeWindow> native,
++                               Profile* profile)
++    : extensions::WindowController(native.get(), profile),
++      native_(std::move(native)) {
++  extensions::WindowControllerList::GetInstance()->AddExtensionWindow(this);
++  // Chromium creates this for the first listener, too late to see earlier tabs.
++  extensions::TabsWindowsAPI::Get(profile)->InitTabsEventRouter();
++}
++
++EmbedderWindow::~EmbedderWindow() {
++  extensions::WindowControllerList::GetInstance()->RemoveExtensionWindow(this);
++}
++
++// static
++EmbedderWindow* EmbedderWindow::Get(content::BrowserContext* context) {
++  return g_window && context && g_window->profile() == context ? g_window
++                                                               : nullptr;
++}
++
++// static
++bool EmbedderWindow::IsActiveTab(const content::WebContents* contents) {
++  return !g_window || g_window->active_ == contents ||
++         g_window->IndexOf(contents) < 0;
++}
++
++void EmbedderWindow::Open(const GURL& url, bool active, OpenCallback callback) {
++  opening_.emplace_back(url, std::move(callback));
++  Emit(base::DictValue()
++           .Set("op", "open")
++           .Set("url", url.spec())
++           .Set("active", active));
++  // The embedder may refuse, or its tab may fail to start.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](base::WeakPtr<EmbedderWindow> window, GURL url) {
++            if (!window) {
++              return;
++            }
++            auto it = std::ranges::find(window->opening_, url,
++                                        &std::pair<GURL, OpenCallback>::first);
++            if (it != window->opening_.end()) {
++              auto callback = std::move(it->second);
++              window->opening_.erase(it);
++              std::move(callback).Run(nullptr);
++            }
++          },
++          weak_.GetWeakPtr(), url),
++      base::Seconds(15));
++}
++
++void EmbedderWindow::Select(content::WebContents* contents) {
++  if (IndexOf(contents) >= 0) {
++    Emit(base::DictValue()
++             .Set("op", "select")
++             .Set("browser", BrowserId(contents)));
++  }
++}
++
++int EmbedderWindow::IndexOf(const content::WebContents* contents) const {
++  auto it = std::ranges::find_if(tabs_, [&](const auto& tab) {
++    return tab->web_contents() == contents;
++  });
++  return it == tabs_.end() ? -1 : static_cast<int>(it - tabs_.begin());
++}
++
++void EmbedderWindow::Add(int browser_id,
++                         content::WebContents* contents,
++                         const GURL& url) {
++  if (IndexOf(contents) >= 0 ||
++      sessions::SessionTabHelper::IdForTab(contents).id() < 0) {
++    return;
++  }
++  sessions::SessionTabHelper::FromWebContents(contents)->SetWindowID(id_);
++  favicon::CreateContentFaviconDriverForWebContents(contents);
++  // Observe before the event router, so that `Remove` runs before it forgets
++  // the tab.
++  tabs_.push_back(std::make_unique<Tab>(*this, contents));
++  auto* api = extensions::TabsWindowsAPI::Get(profile());
++  api->tabs_event_router()->EmbedderTabAdded(*contents, GetTabCount() - 1);
++
++  auto it = std::ranges::find(opening_, url,
++                              &std::pair<GURL, OpenCallback>::first);
++  if (it != opening_.end()) {
++    auto callback = std::move(it->second);
++    opening_.erase(it);
++    std::move(callback).Run(contents);
++  }
++}
++
++void EmbedderWindow::Remove(content::WebContents* contents) {
++  const int index = IndexOf(contents);
++  if (index < 0) {
++    return;
++  }
++  if (active_ == contents) {
++    active_ = nullptr;
++  }
++  extensions::TabsWindowsAPI::Get(profile())
++      ->tabs_event_router()
++      ->EmbedderTabRemoved(*contents);
++  tabs_.erase(tabs_.begin() + index);
++}
++
++void EmbedderWindow::Activate(content::WebContents* contents) {
++  if (active_ == contents || IndexOf(contents) < 0) {
++    return;
++  }
++  active_ = contents;
++  extensions::TabsWindowsAPI::Get(profile())
++      ->tabs_event_router()
++      ->EmbedderTabActivated(*contents);
++}
++
++int EmbedderWindow::GetWindowId() const {
++  return id_.id();
++}
++
++std::string EmbedderWindow::GetWindowTypeText() const {
++  return "normal";
++}
++
++content::WebContents* EmbedderWindow::GetActiveTab() const {
++  return active_;
++}
++
++int EmbedderWindow::GetTabCount() const {
++  return static_cast<int>(tabs_.size());
++}
++
++content::WebContents* EmbedderWindow::GetWebContentsAt(int i) const {
++  return i >= 0 && i < GetTabCount() ? tabs_[i]->web_contents() : nullptr;
++}
++
++bool EmbedderWindow::IsVisibleToTabsAPIForExtension(
++    const extensions::Extension* extension,
++    bool include_dev_tools_windows) const {
++  return !extension || !extension->is_platform_app();
++}
++
++base::DictValue EmbedderWindow::CreateWindowValueForExtension(
++    const extensions::Extension* extension,
++    PopulateTabBehavior populate_tab_behavior,
++    extensions::mojom::ContextType context) const {
++  const gfx::Rect bounds = native_->GetBounds();
++  base::DictValue dict;
++  dict.Set("id", GetWindowId());
++  dict.Set("type", GetWindowTypeText());
++  dict.Set("focused", true);
++  dict.Set("incognito", false);
++  dict.Set("alwaysOnTop", false);
++  dict.Set("state", "normal");
++  dict.Set("left", bounds.x());
++  dict.Set("top", bounds.y());
++  dict.Set("width", bounds.width());
++  dict.Set("height", bounds.height());
++  if (populate_tab_behavior == kPopulateTabs) {
++    dict.Set("tabs", CreateTabList(extension, context));
++  }
++  return dict;
++}
++
++base::ListValue EmbedderWindow::CreateTabList(
++    const extensions::Extension* extension,
++    extensions::mojom::ContextType context) const {
++  using extensions::ExtensionTabUtil;
++  base::ListValue list;
++  for (const auto& tab : tabs_) {
++    auto* contents = tab->web_contents();
++    list.Append(
++        ExtensionTabUtil::CreateTabObject(
++            contents,
++            ExtensionTabUtil::GetScrubTabBehavior(extension, context, contents),
++            extension)
++            .ToValue());
++  }
++  return list;
++}
++
++bool EmbedderWindow::OpenOptionsPage(const extensions::Extension* extension,
++                                     const GURL& url,
++                                     bool open_in_tab) {
++  Open(url, /*active=*/true, base::DoNothing());
++  return true;
++}
++
++// Popups -------------------------------------------------------------------
++
++namespace {
++bool g_popup = false;
++}
++
++ScopedExtensionPopup::ScopedExtensionPopup(bool popup) {
++  g_popup = popup;
++}
++
++ScopedExtensionPopup::~ScopedExtensionPopup() {
++  g_popup = false;
++}
++
++// static
++bool ScopedExtensionPopup::Attach(content::WebContents* contents) {
++  if (!g_popup) {
++    return false;
++  }
++  extensions::SetViewType(contents,
++                          extensions::mojom::ViewType::kExtensionPopup);
++  extensions::ChromeExtensionWebContentsObserver::CreateForWebContents(
++      contents);
++  return true;
++}
++
++// Menus -------------------------------------------------------------------
++
++struct ExtensionMenu::State : public ui::SimpleMenuModel::Delegate {
++  State(content::WebContents* contents,
++        const content::ContextMenuParams& params)
++      : params(params),
++        model(this),
++        matcher(contents->GetBrowserContext(),
++                this,
++                &model,
++                base::BindRepeating(
++                    [](const content::ContextMenuParams& params,
++                       const extensions::MenuItem* item) {
++                      return extensions::context_menu_helpers::
++                          MenuItemMatchesParams(params, item);
++                    },
++                    params)) {}
++
++  void ExecuteCommand(int command_id, int event_flags) override {}
++
++  void Flatten(const ui::MenuModel& menu,
++               const std::u16string& prefix,
++               CefMenuModelImpl& target) {
++    for (size_t i = 0; i < menu.GetItemCount(); ++i) {
++      const auto type = menu.GetTypeAt(i);
++      if (type == ui::MenuModel::TYPE_SEPARATOR || !menu.IsVisibleAt(i)) {
++        continue;
++      }
++      const std::u16string label = prefix + std::u16string(menu.GetLabelAt(i));
++      if (type == ui::MenuModel::TYPE_SUBMENU) {
++        Flatten(*menu.GetSubmenuModelAt(i), label + u": ", target);
++        continue;
++      }
++      const int id = kFirst + static_cast<int>(commands.size());
++      if (id > MENU_ID_USER_LAST) {
++        return;
++      }
++      commands.push_back(menu.GetCommandIdAt(i));
++      const int command = commands.back();
++      if (type == ui::MenuModel::TYPE_CHECK ||
++          type == ui::MenuModel::TYPE_RADIO) {
++        target.AddCheckItem(id, label);
++        target.SetChecked(id, matcher.IsCommandIdChecked(command));
++      } else {
++        target.AddItem(id, label);
++      }
++      target.SetEnabled(id, matcher.IsCommandIdEnabled(command));
++    }
++  }
++
++  // The first embedder command inspects an element.
++  static constexpr int kFirst = MENU_ID_USER_FIRST + 100;
++
++  const content::ContextMenuParams params;
++  ui::SimpleMenuModel model;
++  extensions::ContextMenuMatcher matcher;
++  std::vector<int> commands;
++};
++
++ExtensionMenu::ExtensionMenu() = default;
++ExtensionMenu::~ExtensionMenu() = default;
++
++void ExtensionMenu::Append(content::WebContents* contents,
++                           const content::ContextMenuParams& params,
++                           CefMenuModelImpl& model) {
++  state_.reset();
++  auto* window = EmbedderWindow::Get(contents->GetBrowserContext());
++  if (!window || window->IndexOf(contents) < 0) {
++    return;
++  }
++  auto* menus = extensions::MenuManager::Get(contents->GetBrowserContext());
++  if (!menus) {
++    return;
++  }
++  state_ = std::make_unique<State>(contents, params);
++  std::vector<std::pair<std::u16string, extensions::MenuItem::ExtensionKey>>
++      titles;
++  for (const auto& key : menus->ExtensionIds()) {
++    // Webview menus belong to platform apps.
++    if (key.webview_instance_id != 0) {
++      continue;
++    }
++    titles.emplace_back(state_->matcher.GetTopLevelContextMenuTitle(
++                            key, params.selection_text),
++                        key);
++  }
++  std::ranges::sort(titles, {}, [](const auto& entry) { return entry.first; });
++  int index = 0;
++  for (const auto& [title, key] : titles) {
++    if (!title.empty()) {
++      state_->matcher.AppendExtensionItems(key, params.selection_text, &index,
++                                           /*is_action_menu=*/false);
++    }
++  }
++  if (state_->model.GetItemCount()) {
++    if (model.GetCount()) {
++      model.AddSeparator();
++    }
++    state_->Flatten(state_->model, {}, model);
++  }
++}
++
++bool ExtensionMenu::Execute(int command_id,
++                            content::WebContents* contents,
++                            content::RenderFrameHost* frame) {
++  const int index = command_id - State::kFirst;
++  if (!state_ || index < 0 ||
++      index >= static_cast<int>(state_->commands.size())) {
++    return false;
++  }
++  state_->matcher.ExecuteCommand(state_->commands[index], contents, frame,
++                                 state_->params);
++  return true;
++}
++
++// Permission prompts ------------------------------------------------------
++
++namespace {
++
++using extensions::ExtensionInstallPromptClient;
++
++std::map<int, ExtensionInstallPromptClient::DoneCallback>& Prompts() {
++  static base::NoDestructor<
++      std::map<int, ExtensionInstallPromptClient::DoneCallback>>
++      prompts;
++  return *prompts;
++}
++
++class Prompt : public ExtensionInstallPromptClient {
++ public:
++  ~Prompt() override { Prompts().erase(token_); }
++
++  void OnInstallSuccess(scoped_refptr<const extensions::Extension> extension,
++                        SkBitmap* icon) override {}
++  void OnInstallFailure(const extensions::CrxInstallError& error) override {}
++  void SetUseAppInstalledBubble(bool use_bubble) override {}
++  void SetSkipPostInstallUI(bool skip_ui) override {}
++  // The embedder installs extensions itself.
++  void ConfirmInstall(DoneCallback callback,
++                      const extensions::Extension* extension) override {
++    Refuse(std::move(callback));
++  }
++  void ConfirmReEnable(DoneCallback callback,
++                       const extensions::Extension* extension,
++                       content::BrowserContext* browser_context) override {
++    Refuse(std::move(callback));
++  }
++  void ShowInstallDialog(DoneCallback callback,
++                         const extensions::Extension* extension,
++                         const SkBitmap* icon) override {
++    Refuse(std::move(callback));
++  }
++  void ConfirmPermissions(
++      DoneCallback callback,
++      const extensions::Extension* extension,
++      std::unique_ptr<const extensions::PermissionSet> permissions) override {
++    static int next = 0;
++    token_ = ++next;
++    const auto* provider = extensions::PermissionMessageProvider::Get();
++    base::ListValue warnings;
++    for (const auto& message :
++         provider->GetPermissionMessages(provider->GetAllPermissionIDs(
++             *permissions, extension->GetType()))) {
++      warnings.Append(base::UTF16ToUTF8(message.message()));
++    }
++    Prompts()[token_] = std::move(callback);
++    Emit(base::DictValue()
++             .Set("op", "permission")
++             .Set("token", token_)
++             .Set("id", extension->id())
++             .Set("warnings", std::move(warnings)));
++  }
++
++ private:
++  static void Refuse(DoneCallback callback) {
++    std::move(callback).Run(DoneCallbackPayload(Result::ABORTED));
++  }
++
++  int token_ = 0;
++};
++
++}  // namespace
++
++std::unique_ptr<ExtensionInstallPromptClient> CreateExtensionPrompt(
++    content::BrowserContext* context) {
++  return EmbedderWindow::Get(context) ? std::make_unique<Prompt>() : nullptr;
++}
++
++// The embedder's side ------------------------------------------------------
++
++// Loads extensions, reports their buttons for the active tab and runs them.
++class ExtensionHost : public extensions::ExtensionActionDispatcher::Observer,
++                      public extensions::ExtensionRegistryObserver,
++                      public extensions::ExtensionActionIconFactory::Observer {
++ public:
++  static ExtensionHost& Get() {
++    static base::NoDestructor<ExtensionHost> host;
++    return *host;
++  }
++
++  void Start(Sink sink) {
++    g_sink = sink;
++    if (g_window) {
++      return;
++    }
++    Profile* profile = CefRequestContextImpl::GetProfile(nullptr);
++    if (!profile) {
++      return;
++    }
++    window_.reset(new EmbedderWindow(
++        std::make_unique<EmbedderWindow::NativeWindow>(), profile));
++    g_window = window_.get();
++    dispatcher_ = extensions::ExtensionActionDispatcher::Get(profile);
++    dispatcher_->AddObserver(this);
++    registry_.Observe(extensions::ExtensionRegistry::Get(profile));
++  }
++
++  void Apply(const base::DictValue& message) {
++    if (!g_window) {
++      return;
++    }
++    const std::string* op = message.FindString("op");
++    const std::string* id = message.FindString("id");
++    if (!op) {
++      return;
++    }
++    if (*op == "tab" || *op == "active" || *op == "click") {
++      auto* contents = ContentsOf(message);
++      if (!contents) {
++        return;
++      }
++      if (*op == "tab") {
++        const std::string* url = message.FindString("url");
++        g_window->Add(BrowserId(contents), contents, GURL(url ? *url : ""));
++      } else if (*op == "active") {
++        g_window->Activate(contents);
++        Refresh();
++      } else if (id) {
++        Click(contents, *id);
++      }
++    } else if (*op == "load") {
++      const std::string* path = message.FindString("path");
++      if (path) {
++        Load(base::FilePath::FromUTF8Unsafe(*path));
++      }
++    } else if (*op == "unload" && id) {
++      Unload(*id, message.FindBool("remove").value_or(false));
++    } else if (*op == "permit") {
++      auto it = Prompts().find(message.FindInt("token").value_or(0));
++      if (it != Prompts().end()) {
++        auto callback = std::move(it->second);
++        Prompts().erase(it);
++        std::move(callback).Run(
++            ExtensionInstallPromptClient::DoneCallbackPayload(
++                message.FindBool("allow").value_or(false)
++                    ? ExtensionInstallPromptClient::Result::ACCEPTED
++                    : ExtensionInstallPromptClient::Result::USER_CANCELED));
++      }
++    }
++  }
++
++  void Stop() {
++    if (!g_window) {
++      return;
++    }
++    g_sink = nullptr;
++    registry_.Reset();
++    if (dispatcher_) {
++      dispatcher_->RemoveObserver(this);
++      dispatcher_ = nullptr;
++    }
++    icons_.clear();
++    g_window = nullptr;
++    window_.reset();
++  }
++
++ private:
++  void Load(const base::FilePath& path) {
++    auto installer = extensions::UnpackedInstaller::Create(g_window->profile());
++    installer->set_be_noisy_on_failure(false);
++    installer->set_completion_callback(base::BindOnce(
++        [](const std::string& requested, const extensions::Extension* extension,
++           const base::FilePath& path, const std::u16string& error) {
++          base::DictValue result;
++          result.Set("op", "loaded");
++          result.Set("path", requested);
++          if (extension) {
++            result.Set("id", extension->id());
++          } else {
++            result.Set("error", base::UTF16ToUTF8(error));
++          }
++          Emit(std::move(result));
++        },
++        path.AsUTF8Unsafe()));
++    // The embedder decides on every launch which extensions run. This location
++    // is the only one that Chromium doesn't restore by itself.
++    std::string id;
++    installer->LoadFromCommandLine(path, &id, /*only_allow_apps=*/false);
++  }
++
++  void Unload(const std::string& id, bool remove) {
++    auto* registrar =
++        extensions::ExtensionRegistrar::Get(g_window->profile());
++    if (remove) {
++      std::u16string error;
++      registrar->UninstallExtension(
++          id, extensions::UNINSTALL_REASON_USER_INITIATED, &error);
++    } else {
++      registrar->RemoveExtension(id,
++                                 extensions::UnloadedExtensionReason::DISABLE);
++    }
++  }
++
++  void Click(content::WebContents* contents, const std::string& id) {
++    const auto* extension = extensions::ExtensionRegistry::Get(
++                                g_window->profile())
++                                ->enabled_extensions()
++                                .GetByID(id);
++    auto* runner =
++        extensions::ExtensionActionRunner::GetForWebContents(contents);
++    if (!extension || !runner || g_window->IndexOf(contents) < 0) {
++      return;
++    }
++    auto* action =
++        extensions::ExtensionActionManager::Get(g_window->profile())
++            ->GetExtensionAction(*extension);
++    if (!action || runner->RunAction(extension, true) !=
++                       extensions::ExtensionAction::ShowAction::kShowPopup) {
++      return;
++    }
++    const int tab = extensions::ExtensionTabUtil::GetTabId(contents);
++    Emit(base::DictValue()
++             .Set("op", "popup")
++             .Set("browser", BrowserId(contents))
++             .Set("id", id)
++             .Set("url", action->GetPopupUrl(tab).spec()));
++  }
++
++  // Pages can change a badge many times in one task.
++  void Refresh() {
++    if (pending_) {
++      return;
++    }
++    pending_ = true;
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&ExtensionHost::Report, base::Unretained(this)),
++        base::Milliseconds(16));
++  }
++
++  void Report() {
++    pending_ = false;
++    auto* contents = g_window ? g_window->GetActiveTab() : nullptr;
++    if (!contents) {
++      return;
++    }
++    const int tab = extensions::ExtensionTabUtil::GetTabId(contents);
++    const int browser = BrowserId(contents);
++    if (browser != reported_) {
++      reported_ = browser;
++      sent_.clear();
++    }
++    auto* manager =
++        extensions::ExtensionActionManager::Get(g_window->profile());
++    for (const auto& extension :
++         extensions::ExtensionRegistry::Get(g_window->profile())
++             ->enabled_extensions()) {
++      if (!extensions::Manifest::IsUnpackedLocation(extension->location())) {
++        continue;
++      }
++      auto* action = manager->GetExtensionAction(*extension);
++      if (!action) {
++        continue;
++      }
++      auto& factory = icons_[extension->id()];
++      if (!factory) {
++        factory = std::make_unique<extensions::ExtensionActionIconFactory>(
++            extension.get(), action, this);
++      }
++      const SkColor color = action->GetBadgeBackgroundColor(tab);
++      base::DictValue state;
++      state.Set("op", "action");
++      state.Set("browser", browser);
++      state.Set("id", extension->id());
++      state.Set("title", action->GetTitle(tab));
++      state.Set("badge", action->GetDisplayBadgeText(tab));
++      state.Set("color", base::ListValue()
++                             .Append(static_cast<int>(SkColorGetR(color)))
++                             .Append(static_cast<int>(SkColorGetG(color)))
++                             .Append(static_cast<int>(SkColorGetB(color))));
++      state.Set("enabled", action->GetIsVisible(tab));
++      state.Set("icon", Pixels(factory->GetIcon(tab)));
++      std::string& last = sent_[extension->id()];
++      std::string next;
++      base::JSONWriter::Write(state, &next);
++      if (next != last) {
++        last = std::move(next);
++        Emit(std::move(state));
++      }
++    }
++  }
++
++  // Straight-alpha RGBA, 32 pixels square.
++  static std::string Pixels(const gfx::Image& image) {
++    constexpr int kSide = 32;
++    if (image.IsEmpty()) {
++      return {};
++    }
++    SkBitmap bitmap = image.AsImageSkia().GetRepresentation(2.f).GetBitmap();
++    if (bitmap.drawsNothing()) {
++      return {};
++    }
++    if (bitmap.width() != kSide || bitmap.height() != kSide) {
++      bitmap = skia::ImageOperations::Resize(
++          bitmap, skia::ImageOperations::RESIZE_BEST, kSide, kSide);
++    }
++    std::vector<uint8_t> pixels(kSide * kSide * 4);
++    const auto info = SkImageInfo::Make(kSide, kSide, kRGBA_8888_SkColorType,
++                                        kUnpremul_SkAlphaType);
++    if (!bitmap.readPixels(info, pixels.data(), kSide * 4, 0, 0)) {
++      return {};
++    }
++    return base::Base64Encode(pixels);
++  }
++
++  void OnExtensionActionUpdated(extensions::ExtensionAction* action,
++                                content::WebContents* contents,
++                                content::BrowserContext* context) override {
++    if (!contents || contents == g_window->GetActiveTab()) {
++      Refresh();
++    }
++  }
++  void OnShuttingDown() override { Stop(); }
++
++  void OnExtensionLoaded(content::BrowserContext* context,
++                         const extensions::Extension* extension) override {
++    icons_.erase(extension->id());
++    Refresh();
++  }
++  void OnExtensionUnloaded(
++      content::BrowserContext* context,
++      const extensions::Extension* extension,
++      extensions::UnloadedExtensionReason reason) override {
++    icons_.erase(extension->id());
++    sent_.erase(extension->id());
++  }
++  void OnShutdown(extensions::ExtensionRegistry* registry) override { Stop(); }
++
++  void OnIconUpdated() override { Refresh(); }
++
++  std::unique_ptr<EmbedderWindow> window_;
++  raw_ptr<extensions::ExtensionActionDispatcher> dispatcher_ = nullptr;
++  base::ScopedObservation<extensions::ExtensionRegistry,
++                          extensions::ExtensionRegistryObserver>
++      registry_{this};
++  std::map<std::string, std::unique_ptr<extensions::ExtensionActionIconFactory>>
++      icons_;
++  std::map<std::string, std::string> sent_;
++  int reported_ = 0;
++  bool pending_ = false;
++};
++
++}  // namespace cef
++
++extern "C" {
++
++// Both functions must be called on the browser process UI thread.
++CEF_EXPORT void browser_extensions_observe(cef::Sink sink) {
++  cef::ExtensionHost::Get().Start(sink);
++}
++
++CEF_EXPORT void browser_extensions_apply(const char* json, size_t length) {
++  auto message = base::JSONReader::ReadDict(std::string_view(json, length),
++                                            base::JSON_PARSE_RFC);
++  if (message) {
++    cef::ExtensionHost::Get().Apply(*message);
++  }
++}
++
++}  // extern "C"
+diff --git a/libcef/browser/chrome/extensions/embedder_window.h b/libcef/browser/chrome/extensions/embedder_window.h
+new file mode 100644
+index 0000000..13f5409
+--- /dev/null
++++ b/libcef/browser/chrome/extensions/embedder_window.h
+@@ -0,0 +1,130 @@
++// Presents the embedder's Alloy tabs to extensions as one browser window.
++
++#ifndef CEF_LIBCEF_BROWSER_CHROME_EXTENSIONS_EMBEDDER_WINDOW_H_
++#define CEF_LIBCEF_BROWSER_CHROME_EXTENSIONS_EMBEDDER_WINDOW_H_
++#pragma once
++
++#include <map>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/extensions/window_controller.h"
++#include "components/sessions/core/session_id.h"
++#include "url/gurl.h"
++
++class CefMenuModelImpl;
++
++namespace content {
++class BrowserContext;
++class RenderFrameHost;
++class WebContents;
++struct ContextMenuParams;
++}  // namespace content
++
++namespace extensions {
++class ContextMenuMatcher;
++class ExtensionInstallPromptClient;
++}  // namespace extensions
++
++namespace cef {
++
++class EmbedderWindow : public extensions::WindowController {
++ public:
++  using OpenCallback = base::OnceCallback<void(content::WebContents*)>;
++
++  // Null until the embedder starts using extensions, and for other profiles.
++  static EmbedderWindow* Get(content::BrowserContext* context);
++
++  // True for every page that isn't one of this window's background tabs.
++  static bool IsActiveTab(const content::WebContents* contents);
++
++  ~EmbedderWindow() override;
++
++  // Asks the embedder for a new tab. The callback gets null if none appears.
++  void Open(const GURL& url, bool active, OpenCallback callback);
++  // Asks the embedder to select a tab.
++  void Select(content::WebContents* contents);
++
++  // Returns -1 for pages that aren't tabs.
++  int IndexOf(const content::WebContents* contents) const;
++
++  // extensions::WindowController:
++  int GetWindowId() const override;
++  std::string GetWindowTypeText() const override;
++  void SetFullscreenMode(bool is_fullscreen,
++                         const GURL& extension_url) const override {}
++  content::WebContents* GetActiveTab() const override;
++  int GetTabCount() const override;
++  content::WebContents* GetWebContentsAt(int i) const override;
++  bool IsVisibleToTabsAPIForExtension(
++      const extensions::Extension* extension,
++      bool include_dev_tools_windows) const override;
++  base::DictValue CreateWindowValueForExtension(
++      const extensions::Extension* extension,
++      PopulateTabBehavior populate_tab_behavior,
++      extensions::mojom::ContextType context) const override;
++  base::ListValue CreateTabList(
++      const extensions::Extension* extension,
++      extensions::mojom::ContextType context) const override;
++  bool OpenOptionsPage(const extensions::Extension* extension,
++                       const GURL& url,
++                       bool open_in_tab) override;
++
++ private:
++  friend class ExtensionHost;
++  class NativeWindow;
++  class Tab;
++
++  EmbedderWindow(std::unique_ptr<NativeWindow> native, Profile* profile);
++
++  void Add(int browser_id, content::WebContents* contents, const GURL& url);
++  void Remove(content::WebContents* contents);
++  void Activate(content::WebContents* contents);
++
++  std::unique_ptr<NativeWindow> native_;
++  const SessionID id_ = SessionID::NewUnique();
++  std::vector<std::unique_ptr<Tab>> tabs_;
++  raw_ptr<content::WebContents> active_ = nullptr;
++  std::vector<std::pair<GURL, OpenCallback>> opening_;
++  base::WeakPtrFactory<EmbedderWindow> weak_{this};
++};
++
++// Extension popups must not look like tabs. While one of these exists, new
++// Alloy pages get the helpers of an extension view instead.
++class ScopedExtensionPopup {
++ public:
++  explicit ScopedExtensionPopup(bool popup);
++  ~ScopedExtensionPopup();
++  static bool Attach(content::WebContents* contents);
++};
++
++// The items that extensions add to a page's context menu. Submenus become
++// plain items because the embedder's menu is flat.
++class ExtensionMenu {
++ public:
++  ExtensionMenu();
++  ~ExtensionMenu();
++  void Append(content::WebContents* contents,
++              const content::ContextMenuParams& params,
++              CefMenuModelImpl& model);
++  bool Execute(int command_id,
++               content::WebContents* contents,
++               content::RenderFrameHost* frame);
++
++ private:
++  struct State;
++  std::unique_ptr<State> state_;
++};
++
++// Asks the embedder instead of showing a native dialog. Null when there is no
++// embedder window for `context`.
++std::unique_ptr<extensions::ExtensionInstallPromptClient>
++CreateExtensionPrompt(content::BrowserContext* context);
++
++}  // namespace cef
++
++#endif  // CEF_LIBCEF_BROWSER_CHROME_EXTENSIONS_EMBEDDER_WINDOW_H_
+diff --git a/libcef/browser/menu_manager.cc b/libcef/browser/menu_manager.cc
+index ce2a08b..82a947c 100644
+--- a/libcef/browser/menu_manager.cc
++++ b/libcef/browser/menu_manager.cc
+@@ -185,6 +185,10 @@ bool CefMenuManager::CreateContextMenu(const content::ContextMenuParams& params,
+     model_->AddItem(MENU_ID_USER_FIRST, GetLabel(IDS_CONTENT_CONTEXT_INSPECTELEMENT));
+   }
+ 
++  if (source_document_.AsRenderFrameHostIfValid()) {
++    extension_menu_.Append(web_contents(), params_, *model_);
++  }
++
+   bool custom_menu = false;
+   DCHECK(!custom_menu_callback_);
+ 
+@@ -275,6 +279,11 @@ void CefMenuManager::ExecuteCommand(CefRefPtr<CefMenuModelImpl> source,
+         ->InspectElement(frame, params_.x, params_.y);
+   }
+ 
++  if (extension_menu_.Execute(command_id, web_contents(),
++                              source_document_.AsRenderFrameHostIfValid())) {
++    return;
++  }
++
+   // Give the client a chance to handle the command.
+   CefRefPtr<CefClient> client = browser_->GetClient();
+   if (client.get()) {
+diff --git a/libcef/browser/menu_manager.h b/libcef/browser/menu_manager.h
+index 3307e91..d8457ec 100644
+--- a/libcef/browser/menu_manager.h
++++ b/libcef/browser/menu_manager.h
+@@ -8,6 +8,7 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "cef/libcef/browser/chrome/extensions/embedder_window.h"
+ #include "cef/libcef/browser/menu_model_impl.h"
+ #include "cef/libcef/browser/menu_runner.h"
+ #include "content/public/browser/context_menu_params.h"
+@@ -84,6 +85,8 @@ class CefMenuManager : public CefMenuModelImpl::Delegate,
+   content::ContextMenuParams params_;
+   content::WeakDocumentPtr source_document_;
+ 
++  cef::ExtensionMenu extension_menu_;
++
+   // Not owned by this class.
+   raw_ptr<CefRunContextMenuCallback> custom_menu_callback_ = nullptr;
+ 

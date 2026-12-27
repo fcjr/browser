@@ -1,0 +1,287 @@
+diff --git a/libcef/browser/net_service/cookie_manager_impl.cc b/libcef/browser/net_service/cookie_manager_impl.cc
+index 79fcd2be7..e3e76040a 100644
+--- a/libcef/browser/net_service/cookie_manager_impl.cc
++++ b/libcef/browser/net_service/cookie_manager_impl.cc
+@@ -4,12 +4,23 @@
+ 
+ #include "cef/libcef/browser/net_service/cookie_manager_impl.h"
+ 
++#include <utility>
++#include <vector>
++
+ #include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
+ #include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_util.h"
++#include "cef/include/internal/cef_export.h"
++#include "cef/libcef/browser/request_context_impl.h"
+ #include "cef/libcef/common/net_service/net_service_util.h"
+ #include "cef/libcef/common/time_util.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/storage_partition.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "net/cookies/cookie_partition_key.h"
+ #include "services/network/public/mojom/cookie_manager.mojom.h"
+ #include "url/gurl.h"
+ 
+@@ -406,3 +417,258 @@ CefRefPtr<CefCookieManager> CefCookieManager::GetGlobalManager(
+   CefRefPtr<CefRequestContext> context = CefRequestContext::GetGlobalContext();
+   return context ? context->GetCookieManager(callback) : nullptr;
+ }
++
++// Mirror cookies to and from the embedder --------------------------------------
++//
++// CefCookieManager has no change notifications and drops partition keys. These
++// exports carry complete cookies as JSON for one observer on the UI thread.
++
++namespace {
++
++using CookieSink = void (*)(const char* json, size_t length);
++
++std::optional<base::DictValue> CookieToDict(const net::CanonicalCookie& cc) {
++  // JSON strings cannot carry the arbitrary bytes that Chromium accepts.
++  if (!base::IsStringUTF8AllowingNoncharacters(cc.Name()) ||
++      !base::IsStringUTF8AllowingNoncharacters(cc.Value()) ||
++      !base::IsStringUTF8AllowingNoncharacters(cc.Path())) {
++    return std::nullopt;
++  }
++  base::DictValue dict;
++  if (cc.IsPartitioned()) {
++    // An opaque or nonced partition has no meaning outside this process.
++    auto key = net::CookiePartitionKey::Serialize(cc.PartitionKey());
++    if (!key.has_value() || key->TopLevelSite().empty()) {
++      return std::nullopt;
++    }
++    dict.Set("partition", base::DictValue()
++                              .Set("site", key->TopLevelSite())
++                              .Set("foreign", key->has_cross_site_ancestor()));
++  }
++  dict.Set("name", cc.Name());
++  dict.Set("value", cc.Value());
++  dict.Set("domain", cc.Domain());
++  dict.Set("path", cc.Path());
++  dict.Set("secure", cc.SecureAttribute());
++  dict.Set("http_only", cc.IsHttpOnly());
++  dict.Set("same_site", static_cast<int>(cc.SameSite()));
++  dict.Set("scheme", static_cast<int>(cc.SourceScheme()));
++  if (cc.IsPersistent()) {
++    dict.Set("expires", cc.ExpiryDate().InMillisecondsFSinceUnixEpoch());
++  }
++  return dict;
++}
++
++std::unique_ptr<net::CanonicalCookie> CookieFromDict(const base::DictValue& d,
++                                                     GURL* url) {
++  const auto* name = d.FindString("name");
++  const auto* value = d.FindString("value");
++  const auto* domain = d.FindString("domain");
++  const auto* path = d.FindString("path");
++  if (!name || !value || !domain || domain->empty() || !path) {
++    return nullptr;
++  }
++  std::optional<net::CookiePartitionKey> partition;
++  if (const auto* key = d.FindDict("partition")) {
++    const auto* site = key->FindString("site");
++    auto parsed = net::CookiePartitionKey::FromUntrustedInput(
++        site ? *site : std::string(), key->FindBool("foreign").value_or(true));
++    if (!parsed.has_value()) {
++      return nullptr;
++    }
++    partition = *parsed;
++  }
++  const bool secure = d.FindBool("secure").value_or(false);
++  const bool host_only = domain->front() != '.';
++  *url = GURL((secure || d.FindInt("scheme").value_or(0) == 2 ? "https://"
++                                                              : "http://") +
++              (host_only ? *domain : domain->substr(1)) + "/");
++  if (!url->is_valid()) {
++    return nullptr;
++  }
++  base::Time expires;
++  if (auto ms = d.FindDouble("expires")) {
++    expires = base::Time::FromMillisecondsSinceUnixEpoch(*ms);
++  }
++  auto same_site = net::CookieSameSite::UNSPECIFIED;
++  switch (d.FindInt("same_site").value_or(-1)) {
++    case 0:
++      same_site = net::CookieSameSite::NO_RESTRICTION;
++      break;
++    case 1:
++      same_site = net::CookieSameSite::LAX_MODE;
++      break;
++    case 2:
++      same_site = net::CookieSameSite::STRICT_MODE;
++      break;
++  }
++  return net::CanonicalCookie::CreateSanitizedCookie(
++      *url, *name, *value, host_only ? std::string() : *domain, *path,
++      /*creation_time=*/base::Time(), expires,
++      /*last_access_time=*/base::Time(), secure,
++      d.FindBool("http_only").value_or(false), same_site,
++      net::COOKIE_PRIORITY_DEFAULT, std::move(partition), /*status=*/nullptr);
++}
++
++class CookieMirror : public network::mojom::CookieChangeListener {
++ public:
++  static CookieMirror& Get() {
++    static base::NoDestructor<CookieMirror> mirror;
++    return *mirror;
++  }
++
++  // Send every cookie, then each later change in order.
++  void Observe(CookieSink sink) {
++    CEF_REQUIRE_UIT();
++    sink_ = sink;
++    receiver_.reset();
++    held_.clear();
++    holding_ = true;
++    const uint64_t generation = ++generation_;
++    auto* manager = Manager();
++    if (!manager) {
++      return;
++    }
++    manager->AddGlobalChangeListener(receiver_.BindNewPipeAndPassRemote());
++    // A restarted network service begins with a new subscription and snapshot.
++    receiver_.set_disconnect_handler(base::BindOnce(
++        [](CookieSink sink) {
++          CEF_POST_DELAYED_TASK(
++              CEF_UIT,
++              base::BindOnce([](CookieSink s) { Get().Observe(s); }, sink),
++              250);
++        },
++        sink));
++    manager->GetAllCookies(base::BindOnce(
++        [](uint64_t generation, const net::CookieList& cookies) {
++          Get().Snapshot(generation, cookies);
++        },
++        generation));
++  }
++
++  void Apply(const base::DictValue& request) {
++    CEF_REQUIRE_UIT();
++    const double sequence = request.FindDouble("sequence").value_or(0);
++    const auto* set = request.FindDict("set");
++    const auto* remove = request.FindDict("delete");
++    GURL url;
++    auto cookie = set ? CookieFromDict(*set, &url)
++                      : remove ? CookieFromDict(*remove, &url) : nullptr;
++    auto* manager = Manager();
++    if (!cookie || !manager) {
++      Acknowledge(sequence, false);
++      return;
++    }
++    if (remove) {
++      manager->DeleteCanonicalCookie(
++          *cookie, base::BindOnce([](double sequence, bool ok) {
++                     Get().Acknowledge(sequence, ok);
++                   },
++                                  sequence));
++      return;
++    }
++    net::CookieOptions options;
++    options.set_include_httponly();
++    options.set_same_site_cookie_context(
++        net::CookieOptions::SameSiteCookieContext::MakeInclusive());
++    manager->SetCanonicalCookie(
++        *cookie, url, options,
++        base::BindOnce(
++            [](double sequence, net::CookieAccessResult result) {
++              Get().Acknowledge(sequence, result.status.IsInclude());
++            },
++            sequence));
++  }
++
++ private:
++  static CookieManager* Manager() {
++    auto context = CefRequestContext::GetGlobalContext();
++    auto* browser_context =
++        context ? static_cast<CefRequestContextImpl*>(context.get())
++                      ->GetBrowserContext()
++                : nullptr;
++    return browser_context ? GetCookieManager(browser_context) : nullptr;
++  }
++
++  void Send(base::DictValue message) {
++    if (auto json = base::WriteJson(message); json && sink_) {
++      sink_(json->data(), json->size());
++    }
++  }
++
++  void Acknowledge(double sequence, bool ok) {
++    Send(base::DictValue().Set("ack", sequence).Set("ok", ok));
++  }
++
++  void Snapshot(uint64_t generation, const net::CookieList& cookies) {
++    if (generation != generation_) {
++      return;
++    }
++    base::ListValue list;
++    for (const auto& cookie : cookies) {
++      if (auto dict = CookieToDict(cookie)) {
++        list.Append(std::move(*dict));
++      }
++    }
++    Send(base::DictValue().Set("cookies", std::move(list)));
++    holding_ = false;
++    for (auto& message : std::exchange(held_, {})) {
++      Send(std::move(message));
++    }
++  }
++
++  // network::mojom::CookieChangeListener:
++  void OnCookieChange(const net::CookieChangeInfo& change) override {
++    const char* action;
++    switch (change.cause) {
++      case net::CookieChangeCause::INSERTED:
++      case net::CookieChangeCause::INSERTED_NO_VALUE_CHANGE_OVERWRITE:
++        action = "set";
++        break;
++      case net::CookieChangeCause::EXPLICIT:
++      case net::CookieChangeCause::UNKNOWN_DELETION:
++      case net::CookieChangeCause::EXPIRED_OVERWRITE:
++        action = "delete";
++        break;
++      // Each engine expires and evicts its own copy. An overwrite is followed
++      // by the insertion that caused it.
++      default:
++        return;
++    }
++    auto cookie = CookieToDict(change.cookie);
++    if (!cookie) {
++      return;
++    }
++    auto message = base::DictValue().Set(action, std::move(*cookie));
++    if (holding_) {
++      held_.push_back(std::move(message));
++    } else {
++      Send(std::move(message));
++    }
++  }
++
++  CookieSink sink_ = nullptr;
++  bool holding_ = false;
++  uint64_t generation_ = 0;
++  std::vector<base::DictValue> held_;
++  mojo::Receiver<network::mojom::CookieChangeListener> receiver_{this};
++};
++
++}  // namespace
++
++extern "C" {
++
++// Both functions must be called on the browser process UI thread.
++CEF_EXPORT void browser_cookies_observe(CookieSink sink) {
++  CookieMirror::Get().Observe(sink);
++}
++
++CEF_EXPORT void browser_cookies_apply(const char* json, size_t length) {
++  auto request = base::JSONReader::ReadDict(std::string_view(json, length),
++                                            base::JSON_PARSE_RFC);
++  if (request) {
++    CookieMirror::Get().Apply(*request);
++  }
++}
++
++}  // extern "C"

@@ -1,0 +1,605 @@
+diff --git a/chrome/browser/extensions/api/runtime/chrome_runtime_api_delegate.cc b/chrome/browser/extensions/api/runtime/chrome_runtime_api_delegate.cc
+index d825064..a57b453 100644
+--- a/chrome/browser/extensions/api/runtime/chrome_runtime_api_delegate.cc
++++ b/chrome/browser/extensions/api/runtime/chrome_runtime_api_delegate.cc
+@@ -4,6 +4,11 @@
+ 
+ #include "chrome/browser/extensions/api/runtime/chrome_runtime_api_delegate.h"
+ 
++#include "cef/libcef/features/features.h"
++#if BUILDFLAG(ENABLE_CEF)
++#include "cef/libcef/browser/chrome/extensions/embedder_window.h"
++#endif
++
+ #include <memory>
+ #include <string>
+ #include <utility>
+@@ -409,6 +414,15 @@ void ChromeRuntimeAPIDelegate::OpenOptionsPage(
+   DCHECK(!profile->IsOffTheRecord() ||
+          extensions::IncognitoInfo::IsSplitMode(extension));
+ 
++#if BUILDFLAG(ENABLE_CEF)
++  if (auto* window = cef::EmbedderWindow::Get(browser_context)) {
++    std::move(callback).Run(window->OpenOptionsPage(
++        extension, extensions::OptionsPageInfo::GetOptionsPage(extension),
++        /*open_in_tab=*/true));
++    return;
++  }
++#endif
++
+   BrowserWindowInterface* browser =
+       extensions::browser_window_util::GetLastActiveNormalBrowserWithProfile(
+           *profile, /*include_incognito_or_parent=*/false);
+diff --git a/chrome/browser/extensions/api/tabs/tabs_api.cc b/chrome/browser/extensions/api/tabs/tabs_api.cc
+index 15ed5ba..28a00cb 100644
+--- a/chrome/browser/extensions/api/tabs/tabs_api.cc
++++ b/chrome/browser/extensions/api/tabs/tabs_api.cc
+@@ -7,6 +7,7 @@
+ #include "cef/libcef/features/features.h"
+ #if BUILDFLAG(ENABLE_CEF)
+ #include "cef/libcef/browser/chrome/extensions/chrome_extension_util.h"
++#include "cef/libcef/browser/chrome/extensions/embedder_window.h"
+ #endif
+ 
+ #include "base/memory/weak_ptr.h"
+@@ -523,6 +524,11 @@ ExtensionFunction::ResponseAction TabsGetSelectedFunction::Run() {
+   BrowserWindowInterface* browser =
+       window_controller->GetBrowserWindowInterface();
+   if (!browser) {
++    if (content::WebContents* active = window_controller->GetActiveTab()) {
++      return RespondNow(
++          ArgumentList(tabs::Get::Results::Create(CreateTabObjectHelper(
++              active, extension(), source_context_type(), nullptr, -1))));
++    }
+     return RespondNow(Error(ExtensionTabUtil::kNoCrashBrowserError));
+   }
+   TabListInterface* tab_list = ExtensionTabUtil::GetEditableTabList(*browser);
+@@ -659,6 +665,27 @@ base::ListValue TabsQueryFunction::BuildTabList(
+                         .ToValue());
+     }
+   }
++
++#if BUILDFLAG(ENABLE_CEF)
++  // The embedder has one window, which is both current and focused.
++  auto* window = cef::EmbedderWindow::Get(browser_context());
++  if (window && window->IsVisibleToTabsAPIForExtension(extension(), false) &&
++      (window_id < 0 || window_id == window->GetWindowId()) &&
++      MatchesBool(query_info_.current_window, true) &&
++      MatchesBool(query_info_.last_focused_window, true) &&
++      (window_type.empty() || window_type == window->GetWindowTypeText())) {
++    for (int i = 0; i < window->GetTabCount(); ++i) {
++      content::WebContents* contents = window->GetWebContentsAt(i);
++      auto* tab = ::tabs::TabInterface::MaybeGetFromContents(contents);
++      if (tab && (tab_index < 0 || i == tab_index) &&
++          MatchesTab(tab, url_patterns)) {
++        result.Append(CreateTabObjectHelper(contents, extension(),
++                                            source_context_type(), nullptr, i)
++                          .ToValue());
++      }
++    }
++  }
++#endif
+   return result;
+ }
+ 
+@@ -785,20 +812,24 @@ bool TabsQueryFunction::MatchesTab(::tabs::TabInterface* candidate_tab,
+ 
+   // TODO(https://crbug.com/505306735): Add support (or appropriately handle)
+   // tab freezing, discarding, and auto-discarding on desktop android.
++  // Alloy tabs have no lifecycle unit.
+   if (!MatchesBool(query_info_.frozen,
+-                   tab_lifecycle_unit_external->GetTabState() ==
+-                       ::mojom::LifecycleUnitState::FROZEN)) {
++                   tab_lifecycle_unit_external &&
++                       tab_lifecycle_unit_external->GetTabState() ==
++                           ::mojom::LifecycleUnitState::FROZEN)) {
+     return false;
+   }
+ 
+   if (!MatchesBool(query_info_.discarded,
+-                   tab_lifecycle_unit_external->GetTabState() ==
+-                       ::mojom::LifecycleUnitState::DISCARDED)) {
++                   tab_lifecycle_unit_external &&
++                       tab_lifecycle_unit_external->GetTabState() ==
++                           ::mojom::LifecycleUnitState::DISCARDED)) {
+     return false;
+   }
+ 
+   if (!MatchesBool(query_info_.auto_discardable,
+-                   tab_lifecycle_unit_external->IsAutoDiscardable())) {
++                   !tab_lifecycle_unit_external ||
++                       tab_lifecycle_unit_external->IsAutoDiscardable())) {
+     return false;
+   }
+ #endif
+@@ -912,6 +943,15 @@ ExtensionFunction::ResponseAction TabsCreateFunction::Run() {
+     }
+   }
+ 
++#if BUILDFLAG(ENABLE_CEF)
++  if (auto* window = cef::EmbedderWindow::Get(browser_context())) {
++    window->Open(
++        validated_url_, active_.value_or(true),
++        base::BindOnce(&TabsCreateFunction::OnEmbedderTabCreated, this));
++    return RespondLater();
++  }
++#endif
++
+   // Try to find a suitable browser.
+   // TODO(https://crbug.com/468223125): This is a wild set of tangle
+   // conditions, most of which are inconsistent.
+@@ -1094,6 +1134,17 @@ ExtensionFunction::ResponseAction TabsCreateFunction::Run() {
+   return RespondLater();
+ }
+ 
++void TabsCreateFunction::OnEmbedderTabCreated(content::WebContents* contents) {
++  if (!contents) {
++    Respond(Error(ExtensionTabUtil::kNoCurrentWindowError));
++    return;
++  }
++  Respond(WithArguments(CreateTabObjectHelper(contents, extension(),
++                                              source_context_type(), nullptr,
++                                              -1)
++                            .ToValue()));
++}
++
+ void TabsCreateFunction::OnBrowserWindowCreated(
+     BrowserWindowInterface* browser) {
+   if (!browser) {
+@@ -1424,6 +1475,14 @@ ExtensionFunction::ResponseAction TabsUpdateFunction::Run() {
+     }
+   }
+ 
++#if BUILDFLAG(ENABLE_CEF)
++  if (auto* embedder = cef::EmbedderWindow::Get(browser_context());
++      embedder && params->update_properties.active.value_or(
++                      params->update_properties.selected.value_or(false))) {
++    embedder->Select(contents);
++  }
++#endif
++
+   // Cache the original web contents.
+   content::WebContents* original_contents = contents;
+ 
+@@ -2609,23 +2668,11 @@ content::WebContents* TabsCaptureVisibleTabFunction::GetWebContentsForID(
+     return nullptr;
+   }
+ 
+-  BrowserWindowInterface* browser =
+-      window_controller->GetBrowserWindowInterface();
+-  if (!browser) {
+-    *error = ExtensionTabUtil::kTabStripNotEditableError;
+-    return nullptr;
+-  }
+-  TabListInterface* tab_list = ExtensionTabUtil::GetEditableTabList(*browser);
+-  if (!tab_list) {
+-    *error = ExtensionTabUtil::kTabStripNotEditableError;
+-    return nullptr;
+-  }
+-  ::tabs::TabInterface* tab = tab_list->GetActiveTab();
+-  if (!tab) {
++  content::WebContents* contents = window_controller->GetActiveTab();
++  if (!contents) {
+     *error = "No active web contents to capture";
+     return nullptr;
+   }
+-  content::WebContents* contents = tab->GetContents();
+ 
+   if (!extension()->permissions_data()->CanCaptureVisiblePage(
+           contents->GetLastCommittedURL(),
+diff --git a/chrome/browser/extensions/api/tabs/tabs_api.h b/chrome/browser/extensions/api/tabs/tabs_api.h
+index 85f383e..61fae2d 100644
+--- a/chrome/browser/extensions/api/tabs/tabs_api.h
++++ b/chrome/browser/extensions/api/tabs/tabs_api.h
+@@ -117,6 +117,9 @@ class TabsCreateFunction : public ExtensionFunction {
+   // Called after a new browser window has been created.
+   void OnBrowserWindowCreated(BrowserWindowInterface* browser);
+ 
++  // Called when the embedder has opened a tab, or with null if it didn't.
++  void OnEmbedderTabCreated(content::WebContents* contents);
++
+   // Opens a new tab in the given `browser`. If non-null, sets its opener to
+   // `opener_tab`.
+   void OpenTabInBrowser(BrowserWindowInterface& browser,
+diff --git a/chrome/browser/extensions/api/tabs/tabs_event_router.cc b/chrome/browser/extensions/api/tabs/tabs_event_router.cc
+index f575867..2ad3c82 100644
+--- a/chrome/browser/extensions/api/tabs/tabs_event_router.cc
++++ b/chrome/browser/extensions/api/tabs/tabs_event_router.cc
+@@ -480,7 +480,25 @@ void TabsEventRouter::OnTabAdded(TabListInterface& tab_list,
+ 
+ void TabsEventRouter::OnActiveTabChanged(TabListInterface& tab_list,
+                                          tabs::TabInterface* tab) {
+-  content::WebContents* tab_contents = tab->GetContents();
++  DispatchTabActivatedEvents(tab->GetContents());
++}
++
++void TabsEventRouter::EmbedderTabAdded(content::WebContents& contents,
++                                       int tab_index) {
++  RegisterForTabNotifications(contents, tab_index);
++  DispatchTabCreatedEvent(&contents, /*active=*/false);
++}
++
++void TabsEventRouter::EmbedderTabActivated(content::WebContents& contents) {
++  DispatchTabActivatedEvents(&contents);
++}
++
++void TabsEventRouter::EmbedderTabRemoved(content::WebContents& contents) {
++  DispatchTabRemovedEvent(contents, /*is_window_closing=*/false);
++}
++
++void TabsEventRouter::DispatchTabActivatedEvents(
++    content::WebContents* tab_contents) {
+   CHECK(tab_contents);
+ 
+   auto args = base::MakeRefCounted<EventArgs>();
+diff --git a/chrome/browser/extensions/api/tabs/tabs_event_router.h b/chrome/browser/extensions/api/tabs/tabs_event_router.h
+index d403f7f..8b7c769 100644
+--- a/chrome/browser/extensions/api/tabs/tabs_event_router.h
++++ b/chrome/browser/extensions/api/tabs/tabs_event_router.h
+@@ -66,6 +66,11 @@ class TabsEventRouter : public favicon::FaviconDriverObserver,
+   TabsEventRouter& operator=(const TabsEventRouter&) = delete;
+   ~TabsEventRouter() override;
+ 
++  // Tabs that an embedder keeps outside of any TabListInterface.
++  void EmbedderTabAdded(content::WebContents& contents, int tab_index);
++  void EmbedderTabActivated(content::WebContents& contents);
++  void EmbedderTabRemoved(content::WebContents& contents);
++
+  private:
+   // The platform delegate is basically a platform-specific addendum to this
+   // class, so we allow it to reach into this class's internal state.
+@@ -203,6 +208,8 @@ class TabsEventRouter : public favicon::FaviconDriverObserver,
+   // on, so the tabs before it are skipped. Pass 0 to refresh every tab.
+   void UpdateTabIndices(TabListInterface& tab_list, int first_index);
+ 
++  void DispatchTabActivatedEvents(content::WebContents* contents);
++
+   // TabListInterfaceObserver:
+   void OnTabAdded(TabListInterface& tab_list,
+                   tabs::TabInterface* tab,
+diff --git a/chrome/browser/extensions/api/tabs/tabs_windows_api.cc b/chrome/browser/extensions/api/tabs/tabs_windows_api.cc
+index 7abe8a5..8123d4d 100644
+--- a/chrome/browser/extensions/api/tabs/tabs_windows_api.cc
++++ b/chrome/browser/extensions/api/tabs/tabs_windows_api.cc
+@@ -86,7 +86,9 @@ TabsWindowsAPI::GetFactoryInstance() {
+ 
+ void TabsWindowsAPI::OnListenerAdded(const EventListenerInfo& details) {
+   // Initialize the event routers.
+-  InitTabsEventRouter();
++  if (!tabs_event_router_) {
++    InitTabsEventRouter();
++  }
+   EventRouter::Get(browser_context_)->UnregisterObserver(this);
+ }
+ 
+diff --git a/chrome/browser/extensions/api/tabs/windows_api.cc b/chrome/browser/extensions/api/tabs/windows_api.cc
+index 1d7e8f5..7788f5d 100644
+--- a/chrome/browser/extensions/api/tabs/windows_api.cc
++++ b/chrome/browser/extensions/api/tabs/windows_api.cc
+@@ -4,6 +4,11 @@
+ 
+ #include "chrome/browser/extensions/api/tabs/windows_api.h"
+ 
++#include "cef/libcef/features/features.h"
++#if BUILDFLAG(ENABLE_CEF)
++#include "cef/libcef/browser/chrome/extensions/embedder_window.h"
++#endif
++
+ #include <stdint.h>
+ 
+ #include <algorithm>
+@@ -463,13 +468,19 @@ ExtensionFunction::ResponseAction WindowsGetLastFocusedFunction::Run() {
+         }
+         return true;  // Continue iterating.
+       });
++  WindowController::PopulateTabBehavior populate_tab_behavior =
++      extractor.populate_tabs() ? WindowController::kPopulateTabs
++                                : WindowController::kDontPopulateTabs;
+   if (!last_focused_browser) {
++#if BUILDFLAG(ENABLE_CEF)
++    if (auto* window = cef::EmbedderWindow::Get(browser_context())) {
++      return RespondNow(WithArguments(window->CreateWindowValueForExtension(
++          extension(), populate_tab_behavior, source_context_type())));
++    }
++#endif
+     return RespondNow(Error(tabs_constants::kNoLastFocusedWindowError));
+   }
+ 
+-  WindowController::PopulateTabBehavior populate_tab_behavior =
+-      extractor.populate_tabs() ? WindowController::kPopulateTabs
+-                                : WindowController::kDontPopulateTabs;
+   base::DictValue windows = ExtensionTabUtil::CreateWindowValueForExtension(
+       *last_focused_browser, extension(), populate_tab_behavior,
+       source_context_type());
+@@ -487,6 +498,15 @@ ExtensionFunction::ResponseAction WindowsGetAllFunction::Run() {
+       extractor.populate_tabs() ? WindowController::kPopulateTabs
+                                 : WindowController::kDontPopulateTabs;
+   for (WindowController* controller : *WindowControllerList::GetInstance()) {
++#if BUILDFLAG(ENABLE_CEF)
++    if (controller == cef::EmbedderWindow::Get(browser_context()) &&
++        windows_util::CanOperateOnWindow(this, controller,
++                                         extractor.type_filters())) {
++      window_list.Append(controller->CreateWindowValueForExtension(
++          extension(), populate_tab_behavior, source_context_type()));
++      continue;
++    }
++#endif
+     if (!controller->GetBrowserWindowInterface() ||
+         !windows_util::CanOperateOnWindow(this, controller,
+                                           extractor.type_filters())) {
+@@ -544,6 +564,22 @@ ExtensionFunction::ResponseAction WindowsCreateFunction::Run() {
+   }
+ #endif
+ 
++#if BUILDFLAG(ENABLE_CEF)
++  // Every page of the embedder is a tab in its one window.
++  if (auto* window = cef::EmbedderWindow::Get(browser_context())) {
++    if (urls_.empty()) {
++      urls_.emplace_back("about:blank");
++    }
++    for (size_t i = 1; i < urls_.size(); ++i) {
++      window->Open(urls_[i], /*active=*/false, base::DoNothing());
++    }
++    window->Open(urls_[0], /*active=*/true,
++                 base::BindOnce(&WindowsCreateFunction::OnEmbedderTabCreated,
++                                this));
++    return RespondLater();
++  }
++#endif
++
+   // Decide whether we are opening a normal window or an incognito window.
+   Profile* calling_profile = Profile::FromBrowserContext(browser_context());
+   windows_util::IncognitoResult incognito_result =
+@@ -1039,6 +1075,30 @@ void WindowsCreateFunction::OnBocaWindowCreatedAsynchronously(
+ }
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
++void WindowsCreateFunction::OnEmbedderTabCreated(
++    content::WebContents* contents) {
++#if BUILDFLAG(ENABLE_CEF)
++  auto* window = cef::EmbedderWindow::Get(browser_context());
++  if (window && contents) {
++    base::DictValue value = window->CreateWindowValueForExtension(
++        extension(), WindowController::kDontPopulateTabs,
++        source_context_type());
++    value.Set(
++        ExtensionTabUtil::kTabsKey,
++        base::ListValue().Append(
++            ExtensionTabUtil::CreateTabObject(
++                contents,
++                ExtensionTabUtil::GetScrubTabBehavior(
++                    extension(), source_context_type(), contents),
++                extension())
++                .ToValue()));
++    Respond(WithArguments(std::move(value)));
++    return;
++  }
++#endif
++  Respond(Error(ExtensionTabUtil::kNoCurrentWindowError));
++}
++
+ ExtensionFunction::ResponseAction WindowsUpdateFunction::Run() {
+   std::optional<windows::Update::Params> params =
+       windows::Update::Params::Create(args());
+@@ -1055,6 +1115,15 @@ ExtensionFunction::ResponseAction WindowsUpdateFunction::Run() {
+   BrowserWindowInterface* browser =
+       window_controller->GetBrowserWindowInterface();
+   if (!browser) {
++#if BUILDFLAG(ENABLE_CEF)
++    // Extensions focus the window after selecting a tab. It already is.
++    if (window_controller == cef::EmbedderWindow::Get(browser_context())) {
++      return RespondNow(
++          WithArguments(window_controller->CreateWindowValueForExtension(
++              extension(), WindowController::kDontPopulateTabs,
++              source_context_type())));
++    }
++#endif
+     return RespondNow(Error(ExtensionTabUtil::kNoCrashBrowserError));
+   }
+   ui::BaseWindow* browser_window = browser->GetWindow();
+@@ -1250,6 +1319,9 @@ ExtensionFunction::ResponseAction WindowsRemoveFunction::Run() {
+   }
+ #endif
+ 
++  if (!window_controller->GetBrowserWindowInterface()) {
++    return RespondNow(Error(ExtensionTabUtil::kTabStripNotEditableError));
++  }
+   TabListInterface* tab_list =
+       TabListInterface::From(window_controller->GetBrowserWindowInterface());
+   if (tab_list && !tab_list->IsThisTabListEditable()) {
+diff --git a/chrome/browser/extensions/api/tabs/windows_api.h b/chrome/browser/extensions/api/tabs/windows_api.h
+index 01b97ee..1295b0d 100644
+--- a/chrome/browser/extensions/api/tabs/windows_api.h
++++ b/chrome/browser/extensions/api/tabs/windows_api.h
+@@ -29,6 +29,10 @@ namespace gfx {
+ class Rect;
+ }
+ 
++namespace content {
++class WebContents;
++}
++
+ namespace extensions {
+ 
+ class WindowController;
+@@ -68,6 +72,9 @@ class WindowsCreateFunction : public ExtensionFunction {
+       const api::windows::Create::Params::CreateData& create_data,
+       gfx::Rect& window_bounds);
+ 
++  // Called when the embedder has opened a tab, or with null if it didn't.
++  void OnEmbedderTabCreated(content::WebContents* contents);
++
+ #if BUILDFLAG(IS_ANDROID)
+   void OnBrowserWindowCreatedAsynchronously(BrowserWindowInterface* new_window);
+ #endif
+diff --git a/chrome/browser/extensions/chrome_extension_function_details.cc b/chrome/browser/extensions/chrome_extension_function_details.cc
+index 1e1d95c..8f63f86 100644
+--- a/chrome/browser/extensions/chrome_extension_function_details.cc
++++ b/chrome/browser/extensions/chrome_extension_function_details.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/extensions/chrome_extension_function_details.h"
+ 
++#include "cef/libcef/browser/chrome/extensions/embedder_window.h"
+ #include "chrome/browser/extensions/browser_extension_window_controller.h"
+ #include "chrome/browser/extensions/window_controller.h"
+ #include "chrome/browser/extensions/window_controller_list.h"
+@@ -69,6 +70,9 @@ WindowController* ChromeExtensionFunctionDetails::GetCurrentWindowController()
+         }
+         return true;  // Continue iterating.
+       });
++  if (!window_controller) {
++    window_controller = cef::EmbedderWindow::Get(profile);
++  }
+ 
+   // NOTE(rafaelw): This can return NULL in some circumstances. In particular,
+   // a background_page onload chrome.tabs api call can make it into here
+diff --git a/chrome/browser/extensions/chrome_extension_host_delegate.cc b/chrome/browser/extensions/chrome_extension_host_delegate.cc
+index 47557bd..c1c37e0 100644
+--- a/chrome/browser/extensions/chrome_extension_host_delegate.cc
++++ b/chrome/browser/extensions/chrome_extension_host_delegate.cc
+@@ -4,6 +4,11 @@
+ 
+ #include "chrome/browser/extensions/chrome_extension_host_delegate.h"
+ 
++#include "cef/libcef/features/features.h"
++#if BUILDFLAG(ENABLE_CEF)
++#include "cef/libcef/browser/chrome/extensions/embedder_window.h"
++#endif
++
+ #include <memory>
+ #include <string>
+ 
+@@ -101,6 +106,15 @@ void ChromeExtensionHostDelegate::CreateTab(
+   }
+   TabHelper::CreateForWebContents(web_contents.get());
+ #endif
++#if BUILDFLAG(ENABLE_CEF)
++  if (auto* window = cef::EmbedderWindow::Get(profile)) {
++    window->Open(target_url,
++                 disposition != WindowOpenDisposition::kNewBackgroundTab,
++                 base::DoNothing());
++    return;
++  }
++#endif
++
+   BrowserWindowInterface* browser =
+       browser_window_util::GetLastActiveNormalBrowserWithProfile(
+           *profile, /*include_incognito_or_parent=*/false);
+diff --git a/chrome/browser/extensions/chrome_extensions_browser_client.cc b/chrome/browser/extensions/chrome_extensions_browser_client.cc
+index db58537..f836ee9 100644
+--- a/chrome/browser/extensions/chrome_extensions_browser_client.cc
++++ b/chrome/browser/extensions/chrome_extensions_browser_client.cc
+@@ -4,6 +4,11 @@
+ 
+ #include "chrome/browser/extensions/chrome_extensions_browser_client.h"
+ 
++#include "cef/libcef/features/features.h"
++#if BUILDFLAG(ENABLE_CEF)
++#include "cef/libcef/browser/chrome/extensions/embedder_window.h"
++#endif
++
+ #include <memory>
+ #include <optional>
+ #include <utility>
+@@ -1355,6 +1360,11 @@ ChromeExtensionsBrowserClient::CreateInstallPromptForNativeWindow(
+     gfx::NativeWindow native_window,
+     content::BrowserContext& browser_context,
+     std::unique_ptr<InstallPromptData> prompt) {
++#if BUILDFLAG(ENABLE_CEF)
++  if (auto client = cef::CreateExtensionPrompt(&browser_context)) {
++    return client;
++  }
++#endif
+   return std::make_unique<ExtensionInstallPrompt>(
+       Profile::FromBrowserContext(&browser_context), native_window,
+       std::move(prompt));
+diff --git a/chrome/browser/extensions/extension_tab_util.cc b/chrome/browser/extensions/extension_tab_util.cc
+index f70cbf7..d285dc3 100644
+--- a/chrome/browser/extensions/extension_tab_util.cc
++++ b/chrome/browser/extensions/extension_tab_util.cc
+@@ -96,6 +96,7 @@ static_assert(BUILDFLAG(ENABLE_EXTENSIONS_CORE));
+ 
+ #if BUILDFLAG(ENABLE_CEF)
+ #include "cef/libcef/browser/chrome/extensions/chrome_extension_util.h"
++#include "cef/libcef/browser/chrome/extensions/embedder_window.h"
+ #endif
+ 
+ using content::NavigationEntry;
+@@ -377,6 +378,13 @@ api::tabs::Tab ExtensionTabUtil::CreateTabObject(
+ 
+   tabs::TabInterface* tab_interface =
+       tab_list ? tab_list->GetTab(tab_index) : nullptr;
++#if BUILDFLAG(ENABLE_CEF)
++  if (auto* window = cef::EmbedderWindow::Get(contents->GetBrowserContext());
++      window && !tab_interface) {
++    tab_object.index = window->IndexOf(contents);
++    tab_interface = tabs::TabInterface::MaybeGetFromContents(contents);
++  }
++#endif
+ 
+   bool is_active = tab_interface ? tab_interface->IsActivated() : true;
+   tab_object.active = is_active;
+diff --git a/extensions/browser/api/permissions/permissions_api.cc b/extensions/browser/api/permissions/permissions_api.cc
+index 21fc0bc..a5c9cc7 100644
+--- a/extensions/browser/api/permissions/permissions_api.cc
++++ b/extensions/browser/api/permissions/permissions_api.cc
+@@ -322,9 +322,7 @@ ExtensionFunction::ResponseAction PermissionsRequestFunction::Run() {
+ 
+   gfx::NativeWindow native_window =
+       ExtensionsBrowserClient::Get()->GetNativeWindowForFunction(*this);
+-  if (!native_window && g_dialog_action == DialogAction::kDefault) {
+-    return RespondNow(Error("Could not find an active window."));
+-  }
++  // Alloy tabs have no native window. The embedder shows the prompt.
+ 
+   std::optional<api::permissions::Request::Params> params =
+       api::permissions::Request::Params::Create(args());
+diff --git a/extensions/browser/events/lazy_event_dispatch_util.cc b/extensions/browser/events/lazy_event_dispatch_util.cc
+index 4f62815..40792fb 100644
+--- a/extensions/browser/events/lazy_event_dispatch_util.cc
++++ b/extensions/browser/events/lazy_event_dispatch_util.cc
+@@ -11,6 +11,8 @@
+ #include "content/public/browser/browser_context.h"
+ #include "extensions/browser/event_router.h"
+ #include "extensions/browser/extension_prefs.h"
++#include "extensions/common/extension.h"
++#include "extensions/common/mojom/manifest.mojom-shared.h"
+ 
+ namespace extensions {
+ 
+@@ -24,6 +26,7 @@ const char kPrefPreviousVersion[] = "previous_version";
+ // chrome.runtime.onInstalled event during the extension load.
+ const char kPrefPendingOnInstalledEventDispatchInfo[] =
+     "pending_on_installed_event_dispatch_info";
++const char kPrefCommandLineVersion[] = "command_line_version";
+ 
+ }  // namespace
+ 
+@@ -69,6 +72,26 @@ void LazyEventDispatchUtil::OnExtensionWillBeInstalled(
+     const Extension* extension,
+     bool is_update,
+     const std::string& old_name) {
++  // An embedder loads these again on each launch, which is not an install.
++  if (extension->location() == mojom::ManifestLocation::kCommandLine) {
++    ExtensionPrefs* prefs = ExtensionPrefs::Get(browser_context_);
++    const std::string version = extension->VersionString();
++    std::string last;
++    prefs->ReadPrefAsString(extension->id(), kPrefCommandLineVersion, &last);
++    prefs->UpdateExtensionPref(extension->id(), kPrefCommandLineVersion,
++                               base::Value(version));
++    if (!is_update && last == version) {
++      return;
++    }
++    if (!is_update && !last.empty()) {
++      base::DictValue info;
++      info.Set(kPrefPreviousVersion, last);
++      prefs->UpdateExtensionPref(extension->id(),
++                                 kPrefPendingOnInstalledEventDispatchInfo,
++                                 base::Value(std::move(info)));
++      return;
++    }
++  }
+   StorePendingOnInstallInfoToPref(extension);
+ }
+ 

@@ -1,0 +1,54 @@
+{
+  "cef_version": "158.0.7+g8900448+chromium-158.0.8127.108",
+  "cef_revision": "89004482e7003e635a6178275ac8c294c1512103",
+  "chromium_revision": "5ff9b21a37fbc784561076fb23670ae4694bb605",
+  "depot_tools_revision": "132599ebbd8d22d1b1bd5ea703a6d3bc493edd71",
+  "patches": [],
+  "mv2": {
+    "patches": [
+      "patches/chromium/mv2-opt-in.patch",
+      "patches/chromium/alloy-script-executor.patch",
+      "patches/chromium/extension-window.patch",
+      "patches/chromium/late-wake-deadline.patch",
+      "patches/chromium/early-raster-flush.patch",
+      "patches/chromium/inline-gpu-tile.patch",
+      "patches/chromium/reuse-shape-raster.patch",
+      "patches/chromium/prompt-overlay-release.patch",
+      "patches/chromium/rounded-fill-quad.patch",
+      "patches/chromium/native-rounded-fill.patch",
+      "patches/chromium/viewport-gpu-tiles.patch",
+      "patches/chromium/blink-hot-lto.patch",
+      "patches/chromium/svg-path-encoding.patch",
+      "patches/chromium/render-lto.patch",
+      "patches/chromium/early-raster-setup.patch",
+      "patches/chromium/find-stale-scroll.patch"
+    ],
+    "mac_arm64_pgo": {
+      "name": "chrome-mac-arm-8127-1796068412-4d4364959b650735aaff5c1ac01819b4d934e54c-c01477715b6f0db707371434f2faff0d2f17b540.profdata",
+      "sha256": "07e17a80d09d3f3096adfa29e4899303c1b68da1083a0554ff7fd7c7a7bfe799"
+    },
+    "gn_defines": [
+      "is_official_build=false",
+      "dcheck_always_on=false",
+      "is_component_build=false",
+      "symbol_level=0",
+      "blink_symbol_level=0",
+      "v8_symbol_level=0",
+      "chrome_pgo_phase=0"
+    ],
+    "cef_patches": [
+      "patches/cef/extension-background-page.patch",
+      "patches/cef/extension-startup.patch",
+      "patches/cef/docked-devtools.patch",
+      "patches/cef/inspect-element.patch",
+      "patches/cef/mac-display-link.patch",
+      "patches/cef/mac-page-layer.patch",
+      "patches/cef/mac-show-page-layer.patch",
+      "patches/cef/mac-input-clock.patch",
+      "patches/cef/session-history.patch",
+      "patches/cef/find-scroll.patch",
+      "patches/cef/site-cookies.patch",
+      "patches/cef/extension-window.patch"
+    ]
+  }
+}

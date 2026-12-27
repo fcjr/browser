@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-dGVzdA=='">
+<iframe name="result" hidden></iframe>
+<form id="editor" action="/result" target="result">
+  <textarea id="note"></textarea>
+  <input autocomplete="off" id="private">
+  <input autocomplete="cc-number" id="payment">
+  <input id="check" type="checkbox">
+  <select id="choice"><option>a</option><option>b</option></select>
+</form>
+<form id="login"><input type="password" id="password"></form>
+<div id="outer" style="overflow:auto;width:240px;height:100px">
+  <div style="width:800px;height:1200px">
+    <div style="overflow:auto;width:200px;height:75px;margin-top:312px"></div>
+  </div>
+</div>
+<script nonce="dGVzdA==">
+const note = document.querySelector('#note');
+const outer = document.querySelector('#outer'), inner = outer.firstElementChild.firstElementChild;
+note.addEventListener('input', () => {
+    outer.scrollTo(13, 310);
+    inner.scrollTo(47, 526);
+});
+addEventListener("keydown", e => {
+    if (e.key === 'x' || e.key === 'y' || e.key === 'z') {
+        e.preventDefault();
+        const target = {x: '#check', y: '#choice', z: '#password'}[e.key];
+        document.querySelector(target).focus();
+    }
+    if (e.key === 's') {
+        e.preventDefault();
+        document.querySelector('#editor').requestSubmit();
+    }
+    if (e.key === 'r') {
+        e.preventDefault();
+        document.querySelector('#editor').reset();
+    }
+});
+setTimeout(() => {
+    inner.innerHTML = '<div style="width:900px;height:1200px"></div>';
+    note.focus({preventScroll:true});
+    setInterval(() => {
+        const edited = Array.from(document.querySelectorAll("input:not([type=checkbox])"), e => e.value).join("");
+        const report = [note.value || "-", edited || "-", outer.scrollLeft, outer.scrollTop,
+            inner.scrollLeft, inner.scrollTop, Number(document.querySelector('#check').checked),
+            document.querySelector('#choice').value].join("/");
+        if (document.title !== report) document.title = report;
+    }, 40);
+}, 250);
+</script>

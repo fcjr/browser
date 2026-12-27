@@ -1,0 +1,48 @@
+--- a/ui/accelerated_widget_mac/ca_renderer_layer_tree.mm
++++ b/ui/accelerated_widget_mac/ca_renderer_layer_tree.mm
+@@ -16,6 +16,7 @@
+ #include "base/apple/foundation_util.h"
+ #include "base/apple/scoped_cftyperef.h"
+ #include "base/command_line.h"
++#include "base/feature_list.h"
+ #include "base/logging.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/no_destructor.h"
+@@ -45,6 +46,21 @@
+ namespace {
+ 
+ #if BUILDFLAG(IS_MAC)
++BASE_FEATURE(kBrowserNativeRoundedFill, base::FEATURE_DISABLED_BY_DEFAULT);
++
++// On modern macOS the content layer already sets an extended-sRGB CGColor.
++// Leave wide-gamut, translucent and render-pass content on the IOSurface path.
++bool UseNativeRoundedFill(const CARendererLayerParams& params) {
++  if (@available(macOS 14, *)) {
++    return params.rounded_corner_bounds.HasRoundedCorners() &&
++           !params.is_render_pass_draw_quad &&
++           params.background_color.fA == 1.f &&
++           params.background_color.fitsInBytes() &&
++           base::FeatureList::IsEnabled(kBrowserNativeRoundedFill);
++  }
++  return false;
++}
++
+ // Show borders around RenderPassDrawQuad CALayers. which is the output of a
+ // non-root render pass.
+ BASE_FEATURE(kShowMacRenderPassDrawQuadBorders,
+@@ -811,7 +827,14 @@
+   // transparent layers must use real colors to be eligible for low power
+   // detachment in fullscreen.
+   // https://crbug.com/633805
+-  if (!io_surface_ && !tree()->allow_solid_color_layers_ &&
++  bool allow_color = tree()->allow_solid_color_layers_;
++#if BUILDFLAG(IS_MAC)
++  if (!io_surface_ && UseNativeRoundedFill(params)) {
++    TRACE_EVENT0("gpu", "CARendererLayerTree::NativeRoundedFill");
++    allow_color = true;
++  }
++#endif
++  if (!io_surface_ && !allow_color &&
+       background_color_ != SkColors::kBlack &&
+       background_color_ != SkColors::kTransparent) {
+     solid_color_contents_ = SolidColorContents::Get(background_color_);

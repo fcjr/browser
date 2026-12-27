@@ -1,0 +1,74 @@
+--- a/third_party/blink/renderer/core/BUILD.gn
++++ b/third_party/blink/renderer/core/BUILD.gn
+@@ -252,6 +252,49 @@
+     "//third_party/rust/cxx/v1:lib",
+     "//third_party/rust/xml/v1:lib",
+   ]
++}
++
++# Keep cross-file inlining affordable for incremental CEF builds. Only the
++# profiled Apple Silicon build opts in, and only for Blink's hot target and
++# the code that constructs and lays out text, boxes and vector paths.
++browser_hot_lto =
++    is_mac && current_cpu == "arm64" && use_lld && !is_component_build &&
++    !is_debug && !use_thin_lto && chrome_pgo_phase == 2
++if (browser_hot_lto) {
++  browser_layout_sources = filter_include(blink_core_sources_layout,
++                                          [
++                                            "inline/*.cc",
++                                            "svg/*.cc",
++                                            "block*.cc",
++                                            "box_fragment_builder.cc",
++                                            "constraint_space.cc",
++                                            "fragment_builder.cc",
++                                            "length_utils.cc",
++                                            "physical*fragment*.cc",
++                                            "layout_text*.cc",
++                                            "layout_inline.cc",
++                                            "layout_result.cc",
++                                            "layout_view.cc",
++                                            "grid/*.cc",
++                                            "layout_block.cc",
++                                            "layout_box.cc",
++                                            "layout_object.cc",
++                                          ])
++  browser_svg_sources = filter_include(blink_core_sources_svg,
++                                       [
++                                         "svg_parser_utilities.cc",
++                                         "svg_path*.cc",
++                                       ])
++  browser_dom_sources = filter_include(blink_core_sources_dom,
++                                       [
++                                         "character_data.cc",
++                                         "node.cc",
++                                         "text.cc",
++                                         "events/event_target.cc",
++                                       ])
++  browser_lto_sources = rebase_path(browser_dom_sources, "", "dom") +
++                        rebase_path(browser_layout_sources, "", "layout") +
++                        rebase_path(browser_svg_sources, "", "svg")
+ }
+ 
+ component("core") {
+@@ -362,6 +405,10 @@
+       rebase_path(blink_core_sources_xmlhttprequest, "", "xmlhttprequest")
+   sources += rebase_path(blink_core_sources_preferences, "", "preferences")
+ 
++  if (browser_hot_lto) {
++    sources -= browser_lto_sources
++  }
++
+   configs -= core_config_remove
+   configs += core_config_add
+   configs += [ "//v8:external_startup_data" ]
+@@ -532,6 +579,10 @@
+   sources += rebase_path(blink_core_hot_sources_html, "", "html")
+   sources += rebase_path(blink_core_hot_sources_layout, "", "layout")
+   sources += rebase_path(blink_core_hot_sources_css, "", "css")
++  if (browser_hot_lto) {
++    sources += browser_lto_sources
++    cflags_cc = [ "-flto=thin" ]
++  }
+ 
+   defines = []
+ 

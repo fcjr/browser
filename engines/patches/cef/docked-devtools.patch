@@ -1,0 +1,54 @@
+--- a/libcef/browser/alloy/alloy_browser_host_impl.cc
++++ b/libcef/browser/alloy/alloy_browser_host_impl.cc
+@@ -32,7 +32,10 @@
+ #include "cef/libcef/common/net/url_util.h"
+ #include "cef/libcef/common/request_impl.h"
+ #include "cef/libcef/common/values_impl.h"
++#include "chrome/browser/devtools/devtools_ui_bindings.h"
++#include "chrome/browser/devtools/devtools_window.h"
+ #include "chrome/browser/file_select_helper.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "components/input/native_web_keyboard_event.h"
+@@ -40,6 +43,7 @@
+ #include "components/zoom/page_zoom.h"
+ #include "content/browser/gpu/compositor_util.h"
+ #include "content/public/browser/desktop_media_id.h"
++#include "content/public/browser/devtools_agent_host.h"
+ #include "content/public/browser/file_select_listener.h"
+ #include "content/public/browser/keyboard_event_processing_result.h"
+ #include "content/public/browser/navigation_controller.h"
+@@ -138,6 +142,32 @@
+     return nullptr;
+   }
+ 
++  // A native embedder may request the bundled inspector as a second Alloy
++  // surface. Only creation metadata can select the target, never a URL.
++  if (create_params.extra_info &&
++      create_params.extra_info->HasKey("browser.devtools_target")) {
++    auto target = CefBrowserHostBase::FromBrowser(
++        CefBrowserHost::GetBrowserByIdentifier(
++            create_params.extra_info->GetInt("browser.devtools_target")));
++    auto* inspected = target ? target->GetWebContents() : nullptr;
++    auto* context = web_contents->GetBrowserContext();
++    if (inspected && inspected != web_contents &&
++        inspected->GetBrowserContext() == context &&
++        DevToolsWindow::AllowDevToolsFor(Profile::FromBrowserContext(context),
++                                        inspected)) {
++      web_contents->GetController().LoadURL(
++          GURL("devtools://devtools/bundled/devtools_app.html?targetType=tab"),
++          content::Referrer(), ui::PAGE_TRANSITION_AUTO_TOPLEVEL, std::string());
++      if (auto* bindings = DevToolsUIBindings::ForWebContents(web_contents)) {
++        bindings->AttachTo(
++            content::DevToolsAgentHost::GetOrCreateForTab(inspected));
++        return browser.get();
++      }
++    }
++    browser->CloseBrowser(true);
++    return nullptr;
++  }
++
+   GURL url = url_util::MakeGURL(create_params.url, /*fixup=*/true);
+ 
+   if (!url.is_empty()) {

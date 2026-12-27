@@ -1,0 +1,156 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Loading</title>
+<style>
+  body { margin: 0; font: 14px/20px system-ui; }
+  .row { display: flex; gap: 8px; padding: 12px; margin: 8px; border-radius: 8px; box-shadow: 0 1px 4px #0004; }
+  .row i { width: 48px; height: 48px; border-radius: 24px; background: linear-gradient(45deg, #46c, #c64); }
+  input { position: fixed; top: 0; right: 0; }
+</style>
+<input />
+<main></main>
+<script>
+  // Rust sends input and names a test through the URL fragment. The page reports
+  // back in its title, with times in milliseconds since the Unix epoch.
+  // timeOrigin can drift from the system clock, so wait for the clock to tick.
+  const tick = () => {
+    const start = Date.now();
+    while (Date.now() === start);
+    return Date.now() - performance.now();
+  };
+  const origin = Math.min(...Array.from({ length: 5 }, tick));
+  const now = () => origin + performance.now();
+  const main = document.querySelector("main");
+  main.innerHTML = Array.from(
+    { length: 600 },
+    (_, i) => `<div class="row"><i></i><div><b>Item ${i}</b><br />${"Some text to lay out. ".repeat(6)}</div></div>`,
+  ).join("");
+  // The step number tells a new answer from a repeat of the last title.
+  let step = 0;
+  const report = (name, data) => (document.title = [name, step, JSON.stringify(data)].join(" "));
+  const channel = new MessageChannel();
+  let painted = [];
+  channel.port1.onmessage = () => {
+    const time = now();
+    for (const done of painted.splice(0)) done(time);
+  };
+  const afterPaint = (done) =>
+    requestAnimationFrame(() => {
+      painted.push(done);
+      channel.port2.postMessage(0);
+    });
+
+  let events = [];
+  const record = (e) => {
+    // Moves can merge, so Rust numbers them by position.
+    const id = e.type === "pointermove" ? e.clientX - 401 : events.length;
+    const entry = [now(), 0, id];
+    events.push(entry);
+    afterPaint((time) => (entry[1] = time));
+    if (e.type === "pointerdown") main.children[0].style.background = events.length % 2 ? "#ddd" : "";
+  };
+  let block = 0;
+  let frames = null;
+  function frame() {
+    if (!frames) return;
+    frames.push([now(), scrollY]);
+    // Stand in for a page whose scripts keep the main thread busy.
+    const end = performance.now() + block;
+    while (performance.now() < end);
+    requestAnimationFrame(frame);
+  }
+  const cadence = () => {
+    const t = frames.map((f) => f[0]);
+    const gaps = t.slice(1).map((x, i) => x - t[i]).sort((a, b) => a - b);
+    return {
+      fps: (1000 * gaps.length) / (t.at(-1) - t[0]),
+      p95: gaps[Math.floor(gaps.length * 0.95)],
+      max: gaps.at(-1),
+      moved: frames.filter((f, i) => i && f[1] !== frames[i - 1][1]).length,
+      last: frames.findLast((f, i) => i && f[1] !== frames[i - 1][1])?.[0] ?? 0,
+      y: scrollY,
+    };
+  };
+  const work = {
+    // Integer and floating point loops, objects, strings and typed arrays.
+    script() {
+      let sum = 0;
+      for (let n = 0; n < 60; n++) {
+        const a = new Float64Array(50000).map((_, i) => Math.sin(i + n));
+        sum += a.sort()[n];
+        const map = new Map();
+        for (let i = 0; i < 20000; i++) map.set("k" + (i % 5000), { i, n, v: (i * 31) ^ n });
+        sum += JSON.parse(JSON.stringify([...map.values()])).reduce((t, o) => t + o.v, 0);
+        for (let i = 0; i < 2e6; i++) sum = (sum + ((i * 2654435761) >>> 7)) % 1e9;
+      }
+      return sum;
+    },
+    // Build, style, measure and remove elements.
+    dom() {
+      let sum = 0;
+      for (let n = 0; n < 40; n++) {
+        const box = document.createElement("section");
+        for (let i = 0; i < 1000; i++) {
+          const row = document.createElement("div");
+          row.className = "row";
+          row.innerHTML = `<i></i><b>${i}</b><span>text ${n}</span>`;
+          box.append(row);
+        }
+        document.body.append(box);
+        sum += box.offsetHeight;
+        for (const row of box.children) row.style.padding = (n % 9) + "px";
+        sum += box.offsetHeight;
+        box.remove();
+      }
+      return sum;
+    },
+    canvas() {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1000;
+      const c = canvas.getContext("2d");
+      for (let i = 0; i < 30000; i++) {
+        c.fillStyle = `hsl(${i % 360} 60% 50%)`;
+        c.beginPath();
+        c.arc((i * 37) % 1000, (i * 91) % 1000, 20, 0, 7);
+        c.fill();
+      }
+      return c.getImageData(5, 5, 1, 1).data[0];
+    },
+  };
+  const commands = {
+    clear() {
+      events = [];
+      report("cleared", 0);
+    },
+    async input() {
+      await new Promise((r) => setTimeout(r, 100));
+      report("input", { origin, events: events.map(([a, b, id]) => [+(a - origin).toFixed(2), +(b - origin).toFixed(2), id]) });
+    },
+    frames(ms) {
+      block = +ms || 0;
+      frames = [];
+      requestAnimationFrame(frame);
+      report("measuring", block);
+    },
+    stop() {
+      const data = cadence();
+      frames = null;
+      block = 0;
+      scrollTo(0, 0);
+      report("frames", data);
+    },
+    async work(name) {
+      const start = performance.now();
+      work[name]();
+      report("work", performance.now() - start);
+    },
+  };
+  onhashchange = () => {
+    const [name, arg] = location.hash.slice(1).split("=");
+    const [command, n] = name.split("-");
+    step = +n;
+    commands[command](arg);
+  };
+  for (const type of ["pointermove", "pointerdown", "keydown"]) addEventListener(type, record);
+  requestAnimationFrame(() => requestAnimationFrame(() => report("ready", now())));
+</script>

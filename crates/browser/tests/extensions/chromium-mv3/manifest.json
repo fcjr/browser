@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Browser local MV3 check",
+  "version": "1.0",
+  "permissions": ["storage", "declarativeNetRequest"],
+  "background": { "service_worker": "background.js" },
+  "declarative_net_request": {
+    "rule_resources": [{ "id": "local", "enabled": true, "path": "rules.json" }]
+  },
+  "content_scripts": [
+    { "matches": ["http://127.0.0.1/*"], "js": ["content.js"] }
+  ]
+}

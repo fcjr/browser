@@ -1,0 +1,35 @@
+--- a/cc/scheduler/scheduler.cc
++++ b/cc/scheduler/scheduler.cc
+@@ -41,6 +41,8 @@
+ namespace cc {
+ 
+ namespace {
++BASE_FEATURE(kBrowserLateWakeDeadline, base::FEATURE_DISABLED_BY_DEFAULT);
++
+ // This is a fudge factor we subtract from the deadline to account
+ // for message latency and kernel scheduling variability.
+ const base::TimeDelta kDeadlineFudgeFactor = base::Microseconds(1000);
+@@ -889,6 +891,23 @@
+       // have nothing to do.
+       new_deadline = begin_impl_frame_tracker_.Current().frame_time +
+                      begin_impl_frame_tracker_.Current().interval;
++      // A renderer waking from idle can receive a MISSED tick only a few
++      // microseconds before its deadline. Closing an empty frame then strands
++      // the new tree until another refresh. Give it a short chance to activate.
++      // Base the bound on arrival so rescheduling cannot extend it. IMMEDIATE
++      // still draws as soon as the tree is ready, REGULAR and scroll are intact.
++      const auto& frame = begin_impl_frame_tracker_.Current();
++      if (frame.type == viz::BeginFrameArgs::MISSED &&
++          !frame.client_arrival_time.is_null() && !frame.animate_only &&
++          !settings_.commit_to_active_tree &&
++          !pending_begin_frame_args_.IsValid() &&
++          state_machine_->NewActiveTreeLikely() &&
++          base::FeatureList::IsEnabled(kBrowserLateWakeDeadline)) {
++        new_deadline = std::max(
++            new_deadline,
++            frame.client_arrival_time +
++                std::min(base::Milliseconds(2), frame.interval / 4));
++      }
+       // Send early DidNotProduceFrame if we don't expect to produce a frame
+       // soon so that display scheduler doesn't wait unnecessarily.
+       // Note: This will only send one DidNotProduceFrame ack per begin frame.

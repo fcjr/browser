@@ -1,0 +1,44 @@
+<!doctype html>
+<style>
+  body {margin:0}
+  #note, iframe {display:block; width:300px; height:60px; border:0}
+</style>
+<div contenteditable id="note"><b>seed</b><img alt="not saved"><a href="javascript:void(0)">x</a></div>
+<iframe src="/child"></iframe>
+<iframe src="/child"></iframe>
+<iframe id="foreign"></iframe>
+<iframe id="nested" src="/nested"></iframe>
+<iframe id="opaque" sandbox="allow-scripts" src="/child"></iframe>
+<script>
+const note = document.getElementById("note");
+if (sessionStorage.revised) note.firstChild.textContent = "newer";
+note.onclick = () => getSelection().collapse(note.firstChild.firstChild, 4);
+const framesBySlot = Array.from(document.querySelectorAll("iframe"));
+const reports = new Map();
+const blank = document.createElement("iframe");
+document.body.append(blank);
+const body = blank.contentDocument.body;
+body.contentEditable = "true";
+body.innerHTML = "<u>blank</u>";
+body.onclick = () => blank.contentWindow.getSelection().collapse(body.firstChild.firstChild, 5);
+note.onkeydown = e => {
+    if (e.key === "r") {
+        e.preventDefault();
+        sessionStorage.revised = "yes";
+        document.querySelector("#foreign").src = "/child";
+    }
+};
+addEventListener("message", event => {
+    const frame = framesBySlot.find(f => f.contentWindow === event.source);
+    if (frame) reports.set(frame, event.data);
+});
+document.querySelector("#foreign").src = "http://localhost:" + location.port + "/child";
+setTimeout(() => setInterval(() => {
+    if (!note.querySelector("img") && note.querySelector("a[href]")) {
+        document.title = "unsafe link restored";
+        return;
+    }
+    const result = [note.querySelector("b")?.textContent, ...framesBySlot.map(f => reports.get(f)), body.querySelector("u")?.textContent].join("/");
+    if (result !== document.title) document.title = result;
+}, 40), 500);
+</script>

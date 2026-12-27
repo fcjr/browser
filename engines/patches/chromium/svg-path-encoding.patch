@@ -1,0 +1,82 @@
+--- a/third_party/blink/renderer/core/svg/svg_path_byte_stream_builder.cc
++++ b/third_party/blink/renderer/core/svg/svg_path_byte_stream_builder.cc
+@@ -19,7 +19,10 @@
+ 
+ #include "third_party/blink/renderer/core/svg/svg_path_byte_stream_builder.h"
+ 
++#include <array>
++
+ #include "base/compiler_specific.h"
++#include "base/containers/span.h"
+ #include "base/notreached.h"
+ #include "base/numerics/byte_conversions.h"
+ #include "third_party/blink/renderer/core/svg/svg_path_byte_stream.h"
+@@ -65,18 +68,27 @@
+ SVGPathByteStreamBuilder::SVGPathByteStreamBuilder() = default;
+ 
+ void SVGPathByteStreamBuilder::EmitSegment(const PathSegmentData& segment) {
++  // A move, line or smooth quadratic carries exactly one point. Encode
++  // that fixed-width record without advancing a cursor for each field.
++  const auto type = ToAbsolutePathSegType(segment.command);
++  if (type == kPathSegMoveToAbs || type == kPathSegLineToAbs ||
++      type == kPathSegCurveToQuadraticSmoothAbs) {
++    struct PointRecord {
++      std::array<uint8_t, 2> command;
++      std::array<uint8_t, 4> x;
++      std::array<uint8_t, 4> y;
++    };
++    static_assert(sizeof(PointRecord) == sizeof(uint16_t) + 2 * sizeof(float));
++    const PointRecord record{base::U16ToNativeEndian(segment.command),
++                             base::FloatToNativeEndian(segment.target_point.x()),
++                             base::FloatToNativeEndian(segment.target_point.y())};
++    result_.append_range(base::byte_span_from_ref(record));
++    return;
++  }
++
+   CoalescingBuffer buffer(result_);
+   buffer.WriteSegmentType(segment.command);
+-
+   switch (segment.command) {
+-    case kPathSegMoveToRel:
+-    case kPathSegMoveToAbs:
+-    case kPathSegLineToRel:
+-    case kPathSegLineToAbs:
+-    case kPathSegCurveToQuadraticSmoothRel:
+-    case kPathSegCurveToQuadraticSmoothAbs:
+-      buffer.WritePoint(segment.target_point);
+-      break;
+     case kPathSegLineToHorizontalRel:
+     case kPathSegLineToHorizontalAbs:
+       buffer.WriteFloat(segment.target_point.x());
+--- a/third_party/blink/renderer/core/svg/svg_parser_utilities.cc
++++ b/third_party/blink/renderer/core/svg/svg_parser_utilities.cc
+@@ -62,14 +62,25 @@
+     return false;
+   }
+ 
+-  // read the integer part, build right-to-left
++  // Up to seven decimal digits and all their partial sums are exactly
++  // representable in float. Accumulate these during the initial scan, keeping
++  // the original rounding order for larger values (including leading zeros).
+   size_t digits_count = 0;
+-  while (digits_count < span.size() && IsAsciiDigit(span[digits_count])) {
+-    ++digits_count;  // Advance to first non-digit.
++  unsigned small = 0;
++  while (digits_count < 8 && digits_count < span.size() &&
++         IsAsciiDigit(span[digits_count])) {
++    small = small * 10 + (span[digits_count] - '0');
++    ++digits_count;
+   }
+ 
+   FloatType integer = 0;
+-  if (digits_count != 0) {
++  if (digits_count < 8) {
++    integer = static_cast<FloatType>(small);
++    span = span.subspan(digits_count);
++  } else {
++    while (digits_count < span.size() && IsAsciiDigit(span[digits_count])) {
++      ++digits_count;
++    }
+     FloatType multiplier = 1;
+     size_t index = digits_count;
+     while (index > 0) {

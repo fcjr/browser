@@ -1,0 +1,28 @@
+--- a/libcef/browser/native/browser_platform_delegate_native_mac.mm
++++ b/libcef/browser/native/browser_platform_delegate_native_mac.mm
+@@ -512,7 +512,12 @@
+ input::NativeWebKeyboardEvent
+ CefBrowserPlatformDelegateNativeMac::TranslateWebKeyEvent(
+     const CefKeyEvent& key_event) const {
+-  return GetLegacyWebKeyEvent(key_event, currentEventTimestamp());
++  // Offscreen input is forwarded outside AppKit dispatch. currentEvent can
++  // be nil or stale, which breaks Chromium's EventLatency tracing.
++  return GetLegacyWebKeyEvent(
++      key_event, windowless_handler_
++                     ? ui::EventTimeStampToSeconds(ui::EventTimeForNow())
++                     : currentEventTimestamp());
+ }
+ 
+ blink::WebMouseEvent
+@@ -639,8 +644,9 @@
+                       TranslateWebEventModifiers(mouse_event.modifiers));
+ 
+   // timestamp
+-  result.SetTimeStamp(base::TimeTicks() +
+-                      base::Seconds(currentEventTimestamp()));
++  result.SetTimeStamp(windowless_handler_
++                          ? ui::EventTimeForNow()
++                          : ui::EventTimeStampFromSeconds(currentEventTimestamp()));
+ 
+   result.pointer_type = blink::WebPointerProperties::PointerType::kMouse;
+ }

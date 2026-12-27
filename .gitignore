@@ -1,0 +1,4 @@
+/target/
+/deps/
+.DS_Store
+/crates/browser/tests/extensions/*/_metadata/

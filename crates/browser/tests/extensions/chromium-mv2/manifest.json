@@ -1,0 +1,10 @@
+{
+  "manifest_version": 2,
+  "name": "Browser local MV2 check",
+  "version": "1.0",
+  "permissions": ["storage", "webRequest", "webRequestBlocking", "http://127.0.0.1/*"],
+  "background": { "scripts": ["background.js"], "persistent": true },
+  "content_scripts": [
+    { "matches": ["http://127.0.0.1/*"], "js": ["content.js"] }
+  ]
+}

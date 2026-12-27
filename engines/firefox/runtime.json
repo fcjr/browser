@@ -1,0 +1,12 @@
+{
+  "version": "159.0",
+  "revision": 1572,
+  "archives": {
+    "darwin-arm64": {
+      "file": "firefox-mac-arm64.zip",
+      "sha256": "9691b4a07405d8faf8a44f6378d66db480d36159d9e9c4ed1d6066687697e1f2",
+      "binary": "firefox/Nightly.app/Contents/MacOS/firefox",
+      "resources": "firefox/Nightly.app/Contents/Resources"
+    }
+  }
+}

@@ -1,0 +1,57 @@
+--- a/components/viz/service/display_embedder/skia_output_device_buffer_queue.cc
++++ b/components/viz/service/display_embedder/skia_output_device_buffer_queue.cc
+@@ -15,6 +15,7 @@
+ #include "base/debug/alias.h"
+ #include "base/feature_list.h"
+ #include "base/notreached.h"
++#include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
+ #include "components/viz/common/features.h"
+ #include "components/viz/common/switches.h"
+@@ -43,6 +44,19 @@
+ namespace {
+ BASE_FEATURE(kRestartReadAccessForConcurrentReadWrite,
+              base::FEATURE_ENABLED_BY_DEFAULT);
++
++BASE_FEATURE(kBrowserPromptOverlayRelease, base::FEATURE_DISABLED_BY_DEFAULT);
++
++base::TimeDelta OverlayReclaimDelay(base::TimeDelta fallback) {
++#if BUILDFLAG(IS_MAC)
++  // Give Core Animation several refreshes to retire the old layer, then
++  // check ownership before the next interactive update needs another tile.
++  if (base::FeatureList::IsEnabled(kBrowserPromptOverlayRelease)) {
++    return base::Milliseconds(80);
++  }
++#endif
++  return fallback;
++}
+ 
+ base::TimeTicks g_last_reshape_failure = base::TimeTicks();
+ 
+@@ -431,7 +445,7 @@
+   // Unretained: `reclaim_overlays_timer_` is a member of `this`, so the task
+   // won't run if it has been destructed.
+   reclaim_overlays_timer_.Start(
+-      FROM_HERE, kDelayForOverlaysReclaim,
++      FROM_HERE, OverlayReclaimDelay(kDelayForOverlaysReclaim),
+       base::BindOnce(&SkiaOutputDeviceBufferQueue::ReleaseOverlays,
+                      base::Unretained(this)));
+ }
+@@ -445,7 +459,7 @@
+   //   DoFinishSwapBuffers(), so we should not touch the overlays.
+ 
+   if (swap_time_clock_->NowTicks() - last_swap_time_ <
+-          kDelayForOverlaysReclaim ||
++          OverlayReclaimDelay(kDelayForOverlaysReclaim) ||
+       has_overlays_scheduled_but_swap_not_finished_) {
+     PostReleaseOverlays();
+     return;
+@@ -472,6 +486,8 @@
+   });
+ 
+   if (!released_overlays.empty()) {
++    TRACE_EVENT1("gpu", "SkiaOutputDeviceBufferQueue::ReleaseIdleOverlays",
++                 "count", released_overlays.size());
+     release_overlays_callback_.Run(released_overlays);
+   }
+ }

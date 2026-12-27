@@ -1,0 +1,24 @@
+--- a/extensions/browser/manifest_v2_util.cc
++++ b/extensions/browser/manifest_v2_util.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "extensions/browser/manifest_v2_util.h"
+ 
++#include "base/command_line.h"
+ #include "extensions/buildflags/buildflags.h"
+ #include "extensions/common/extension.h"
+ #include "extensions/common/manifest.h"
+@@ -20,6 +21,13 @@
+ bool IsExtensionAffected(int manifest_version,
+                          Manifest::Type manifest_type,
+                          mojom::ManifestLocation manifest_location) {
++  // Opt in to the browser's compatibility build for ordinary MV2 extensions.
++  // Keep the native manifest, permission, signature and blocklist checks.
++  if (manifest_version == 2 && manifest_type == Manifest::Type::kExtension &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("browser-enable-mv2")) {
++    return false;
++  }
++
+   // Only extensions < MV3.
+   if (manifest_version >= 3) {
+     return false;

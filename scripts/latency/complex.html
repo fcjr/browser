@@ -1,0 +1,130 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Input latency test</title>
+<style>
+  * { box-sizing: border-box }
+  html { scrollbar-width: none }
+  body { margin: 0; font: 15px/1.5 system-ui; color: #1d3142; background: #f3f6fa; user-select: none }
+  header { position: sticky; top: 0; z-index: 1; display: flex; justify-content: space-between;
+           align-items: center; padding: 14px 32px; background: #172e49; color: white }
+  header strong { font-size: 20px }
+  output { border-radius: 5px; padding: 4px 12px; background: #ffffff21; font-variant-numeric: tabular-nums }
+  main { max-width: 1100px; margin: 20px auto }
+  article, aside { background: white; box-shadow: 0 2px 8px #0e203912; border-radius: 12px }
+  .dashboard { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px }
+  .dashboard article { padding: 14px 18px; background: linear-gradient(165deg, white 55%, #ebf4fb) }
+  .dashboard h2 { margin: 0; font-size: 15px }
+  .dashboard b { font-size: 24px; font-variant-numeric: tabular-nums }
+  svg { display: block; width: 100%; height: 76px; margin-top: 5px; background: repeating-linear-gradient(#dde8ee 0 1px, transparent 1px 19px) }
+  .feed { display: grid; grid-template-columns: 1fr 320px; gap: 20px; align-items: start }
+  .feed article { display: flex; gap: 16px; align-items: center; padding: 14px; margin-bottom: 12px }
+  .feed article.selected { outline: 2px solid #1565be; background: #ecf5ff }
+  .feed img { object-fit: cover; border-radius: 7px }
+  .feed h2 { margin: 0; font-size: 18px }
+  .feed p { margin: 3px 0 0; color: #546477 }
+  aside { position: sticky; top: 76px; padding: 18px }
+  #pulse { position: fixed; right: 0; bottom: 0; width: 8px; height: 8px }
+</style>
+<header><strong></strong><output></output></header>
+<main></main><div id="pulse"></div>
+<script>
+  const workload = location.hash.slice(1);
+  const main = document.querySelector("main");
+  const statusLabel = document.querySelector("output");
+  main.className = workload;
+  const names = ["Coast", "Plateau", "Forest", "Wetlands", "Hills", "Estuary",
+                 "Marsh", "Highlands", "Valley"];
+  const series = (length, make) => Array.from({length}, (_, i) => make(i));
+  let update, revision = 0, n = 0, ready = false;
+
+  if (workload === "dashboard") {
+    document.querySelector("strong").textContent = "Regional traffic";
+    main.innerHTML = names.map(name => `
+      <article><h2>${name}</h2><b></b> visitors
+        <svg viewBox="0 0 320 76" preserveAspectRatio="none">
+          <path fill="none" stroke-width="2.5" stroke-linejoin="round"/>
+        </svg>
+      </article>`).join("");
+    const charts = [...main.children].map(card =>
+      [card.querySelector("b"), card.querySelector("path")]);
+    update = step => charts.forEach(([label, line], i) => {
+      const value = (step * 173 + i * 719) % 9000;
+      label.textContent = 1000 + value;
+      line.setAttribute("stroke", `hsl(${(i * 37 + step) % 360} 65% 40%)`);
+      line.setAttribute("d", "M" + series(81, x =>
+        `${4*x},${38 + Math.round(24*Math.sin((x+step+i)/8)) + (value*x)%17-8}`).join(" L"));
+    });
+  } else if (workload === "feed") {
+    document.querySelector("strong").textContent = "Field notes";
+    // Generate and decode local thumbnails before timing. No network or user data.
+    const canvas = document.createElement("canvas");
+    canvas.width = 560;
+    canvas.height = 240;
+    const ctx = canvas.getContext("2d");
+    const images = series(24, i => {
+      const sky = ctx.createLinearGradient(0, 0, 0, 240);
+      sky.addColorStop(0, `hsl(${180+i*3} 50% 56%)`);
+      sky.addColorStop(1, "#ffdca1");
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, 560, 240);
+      for (let j = 0; j < 5; j++) {
+        ctx.fillStyle = `hsl(${145+i*4} 30% ${52-j*8}%)`;
+        ctx.beginPath();
+        ctx.moveTo(0, 240);
+        for (let x = 0; x <= 560; x += 4)
+          ctx.lineTo(x, 95 + 27*j + 32*Math.sin(x/80+i+j) + 12*Math.sin(x/30+i*j));
+        ctx.lineTo(560, 240);
+        ctx.fill();
+      }
+      return canvas.toDataURL();
+    });
+    main.innerHTML = '<section></section><aside><img width="284" height="146"><h2></h2><p></p></aside>';
+    const list = main.querySelector("section"), detail = main.querySelector("aside");
+    const rows = series(240, i => {
+      const row = document.createElement("article");
+      row.innerHTML = `<img width="132" height="72"><div><h2>${names[i%names.length]} survey ${i+1}</h2>
+        <p>Observations from the morning walk along the river trail.</p><small hidden></small></div>`;
+      row.querySelector("img").src = images[i%images.length];
+      list.append(row);
+      return row;
+    });
+    let selected = rows[0];
+    update = step => {
+      selected.classList.remove("selected");
+      selected.querySelector("small").hidden = true;
+      selected = rows[step % 5];
+      selected.classList.add("selected");
+      const caption = selected.querySelector("small");
+      caption.textContent = `Revision ${step} · ${step%18+1} observations`;
+      caption.hidden = false;
+      detail.querySelector("img").src = images[step % images.length];
+      detail.querySelector("h2").textContent = selected.querySelector("h2").textContent;
+      detail.querySelector("p").textContent = caption.textContent;
+    };
+  } else {
+    throw Error("Unknown workload");
+  }
+
+  function render(step) {
+    update(step);
+    statusLabel.textContent = "Update " + step;
+    revision = step;
+  }
+  render(0);
+  Promise.all([...document.images].map(image => image.decode())).then(() => {
+    ready = true;
+    addEventListener("pointerdown", () => render(revision + 1));
+    addEventListener("keydown", e => {
+      if (e.code === "KeyA" && !e.repeat) render(revision + 1);
+    });
+  });
+  const pulse = document.querySelector("#pulse");
+  let start;
+  function calibrate(t) {
+    start ??= t;
+    pulse.style.background = ++n % 2 ? "white" : "black";
+    if (t - start < 3200) requestAnimationFrame(calibrate);
+    else pulse.style.background = "black";
+  }
+  requestAnimationFrame(calibrate);
+</script>

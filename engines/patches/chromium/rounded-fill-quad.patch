@@ -1,0 +1,181 @@
+--- a/cc/layers/picture_layer_impl.cc
++++ b/cc/layers/picture_layer_impl.cc
+@@ -14,6 +14,7 @@
+ #include <set>
+ #include <utility>
+ 
++#include "base/feature_list.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/no_destructor.h"
+ #include "base/system/sys_info.h"
+@@ -27,6 +28,7 @@
+ #include "cc/layers/append_quads_context.h"
+ #include "cc/layers/append_quads_data.h"
+ #include "cc/paint/display_item_list.h"
++#include "cc/paint/paint_op_buffer_iterator.h"
+ #include "cc/tiles/tile_manager.h"
+ #include "cc/tiles/tiling_set_raster_queue_all.h"
+ #include "cc/trees/draw_property_utils.h"
+@@ -205,6 +207,101 @@
+   DCHECK(!solid_color() || layer_impl->tilings_->num_tilings() == 0);
+ 
+   layer_impl->SanityCheckTilingState();
++}
++
++namespace {
++
++BASE_FEATURE(kBrowserRoundedFillQuad, base::FEATURE_DISABLED_BY_DEFAULT);
++
++// Only promote a single antialiased, opaque sRGB fill covering the entire
++// recording. A simple circular corner is representable by both Viz and CA.
++const DrawRRectOp* RoundedFill(const RasterSource* source) {
++  if (!source || !source->requires_clear() ||
++      source->recording_scale_factor() != 1.f ||
++      !source->GetDisplayItemList()) {
++    return nullptr;
++  }
++  const auto& list = *source->GetDisplayItemList();
++  if (list.num_paint_ops() != 1 || list.bounds() != gfx::Rect(source->size())) {
++    return nullptr;
++  }
++  const PaintOp* op = list.paint_op_buffer().begin().get();
++  if (op->GetType() == PaintOpType::kDrawRecord) {
++    const auto& ops = static_cast<const DrawRecordOp*>(op)->record.buffer();
++    if (ops.size() != 1) {
++      return nullptr;
++    }
++    op = ops.begin().get();
++  }
++  if (op->GetType() != PaintOpType::kDrawRRect) {
++    return nullptr;
++  }
++  const auto* fill = static_cast<const DrawRRectOp*>(op);
++  const auto& rect = fill->rrect;
++  const auto& flags = fill->flags;
++  if (!rect.isSimple() ||
++      rect.rect() != SkRect::MakeIWH(source->size().width(),
++                                    source->size().height()) ||
++      rect.getSimpleRadii().x() != rect.getSimpleRadii().y() ||
++      !flags.CanConvertToCorePaintFlags() || !flags.isAntiAlias() ||
++      flags.isDither() || flags.getStyle() != PaintFlags::kFill_Style ||
++      flags.getBlendMode() != SkBlendMode::kSrcOver) {
++    return nullptr;
++  }
++  const auto& color = flags.getColor4f();
++  return color.fA == 1.f && color.fR >= 0.f && color.fR <= 1.f &&
++                 color.fG >= 0.f && color.fG <= 1.f && color.fB >= 0.f &&
++                 color.fB <= 1.f
++             ? fill
++             : nullptr;
++}
++
++}  // namespace
++
++bool PictureLayerImpl::CanDrawRoundedFill() const {
++  if (!base::FeatureList::IsEnabled(kBrowserRoundedFillQuad) ||
++      !raster_source_ || solid_color() || contents_opaque() ||
++      bounds() != raster_source_->size() || is_backdrop_filter_mask() ||
++      canvas_drawable_id() || raster_even_if_not_drawn() ||
++      layer_tree_impl()->settings().TreesInVizInClientProcess()) {
++    return false;
++  }
++  const auto& props = draw_properties();
++  return props.mask_filter_info.IsEmpty() &&
++         !props.screen_space_transform_is_animating &&
++         props.target_space_transform.IsIdentityOrInteger2dTranslation() &&
++         RoundedFill(raster_source_.get());
++}
++
++bool PictureLayerImpl::HasMissingTiles() const {
++  return !CanDrawRoundedFill() &&
++         TileBasedLayerImpl<PictureLayerTiling>::HasMissingTiles();
++}
++
++void PictureLayerImpl::AppendQuads(const AppendQuadsContext& context,
++                                   viz::CompositorRenderPass* render_pass,
++                                   AppendQuadsData* append_quads_data) {
++  if (!CanDrawRoundedFill() ||
++      context.draw_mode == DRAW_MODE_RESOURCELESS_SOFTWARE) {
++    TileBasedLayerImpl<PictureLayerTiling>::AppendQuads(context, render_pass,
++                                                       append_quads_data);
++    return;
++  }
++  TRACE_EVENT0("gpu", "PictureLayerImpl::RoundedFillQuad");
++  WillAppendQuads();
++  ClearLastAppendQuadsScales();
++  const auto& fill = *RoundedFill(raster_source_.get());
++  auto* state = render_pass->CreateAndAppendSharedQuadState();
++  // The corners remain transparent. Never occlude the layer underneath.
++  PopulateSharedQuadState(state, /*contents_opaque=*/false);
++  state->mask_filter_info = gfx::MaskFilterInfo(gfx::RRectF(fill.rrect));
++  state->mask_filter_info.ApplyTransform(state->quad_to_target_transform);
++  state->is_fast_rounded_corner = false;
++  const EffectNode& effect = GetEffectTree().Node(effect_tree_index());
++  SolidColorLayerImpl::AppendSolidQuads(
++      render_pass, draw_properties().occlusion_in_content_space, state,
++      state->visible_quad_layer_rect, fill.flags.getColor4f(),
++      /*force_anti_aliasing_off=*/true, effect.blend_mode, append_quads_data);
+ }
+ 
+ void PictureLayerImpl::AppendQuadsForResourcelessSoftwareDraw(
+@@ -607,6 +704,12 @@
+   // The |new_invalidation| must be cleared before updating tilings since they
+   // access the invalidation through the PictureLayerTilingClient interface.
+   invalidation_ = std::move(new_invalidation);
++  // There is no tile completion notification for a promoted fill.
++  if (!invalidation_.IsEmpty() &&
++      base::FeatureList::IsEnabled(kBrowserRoundedFillQuad) &&
++      RoundedFill(raster_source_.get())) {
++    UnionWithExistingDamage(invalidation_.bounds());
++  }
+ 
+   bool can_have_tilings = CanHaveTilings();
+   DCHECK(!pending_set ||
+--- a/cc/layers/picture_layer_impl.h
++++ b/cc/layers/picture_layer_impl.h
+@@ -67,6 +67,14 @@
+   Region GetInvalidationRegionForDebugging() override;
+   DamageReasonSet GetDamageReasons() const override;
+   void DidDraw(viz::ClientResourceProvider* resource_provider) override;
++
++  // A rounded solid quad needs no raster task. Keep the regular tilings
++  // and invalidations up to date for transitions back to tiled content.
++  bool CanDrawRoundedFill() const;
++  bool HasMissingTiles() const override;
++  void AppendQuads(const AppendQuadsContext& context,
++                   viz::CompositorRenderPass* render_pass,
++                   AppendQuadsData* append_quads_data) override;
+ 
+   bool ComputeCheckerboardedNeedsRecord() override;
+ 
+--- a/cc/tiles/raster_tile_priority_queue_all.cc
++++ b/cc/tiles/raster_tile_priority_queue_all.cc
+@@ -54,7 +54,7 @@
+ 
+   const bool cc_slimming_enabled = features::IsCCSlimmingEnabled();
+   for (PictureLayerImpl* layer : layers) {
+-    if (!layer->HasValidTilePriorities())
++    if (!layer->HasValidTilePriorities() || layer->CanDrawRoundedFill())
+       continue;
+ 
+     PictureLayerTilingSet* tiling_set = layer->picture_layer_tiling_set();
+--- a/cc/tiles/raster_tile_priority_queue_required.cc
++++ b/cc/tiles/raster_tile_priority_queue_required.cc
+@@ -19,7 +19,7 @@
+     std::vector<std::unique_ptr<TilingSetRasterQueueRequired>>* queues) {
+   const bool cc_slimming_enabled = features::IsCCSlimmingEnabled();
+   for (PictureLayerImpl* layer : layers) {
+-    if (!layer->HasValidTilePriorities())
++    if (!layer->HasValidTilePriorities() || layer->CanDrawRoundedFill())
+       continue;
+ 
+     PictureLayerTilingSet* tiling_set = layer->picture_layer_tiling_set();
+@@ -59,7 +59,7 @@
+     PictureLayerImplRange active_layers) {
+   const bool cc_slimming_enabled = features::IsCCSlimmingEnabled();
+   for (PictureLayerImpl* layer : active_layers) {
+-    if (!layer->HasValidTilePriorities())
++    if (!layer->HasValidTilePriorities() || layer->CanDrawRoundedFill())
+       continue;
+ 
+     PictureLayerTilingSet* tiling_set = layer->picture_layer_tiling_set();

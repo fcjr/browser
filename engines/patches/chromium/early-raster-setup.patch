@@ -1,0 +1,28 @@
+--- a/gpu/command_buffer/client/raster_implementation.cc
++++ b/gpu/command_buffer/client/raster_implementation.cc
+@@ -99,6 +99,8 @@
+              base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+ namespace {
++
++BASE_FEATURE(kBrowserStreamRaster, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ const uint32_t kMaxTransferCacheEntrySizeForTransferBuffer = 1024;
+ const size_t kMaxImmediateDeletedPaintCachePaths = 1024;
+@@ -1380,6 +1382,16 @@
+     return;
+   }
+ 
++  // Send the queued mailbox wait and BeginRaster before expensive
++  // serialization. The GPU can acquire the surface while this worker
++  // encodes the display list. Leave the raster payload and all release
++  // fences in their usual order. No partial tiles are submitted to Viz.
++  if (list->TotalOpCount() >= 64 &&
++      base::FeatureList::IsEnabled(kBrowserStreamRaster)) {
++    TRACE_EVENT0("gpu", "RasterImplementation::StreamRaster");
++    ShallowFlushCHROMIUM();
++  }
++
+   // TODO(enne): Tune these numbers
+   static constexpr uint32_t kMinAlloc = 16 * 1024;
+   uint32_t free_size = std::max(GetTransferBufferFreeSize(), kMinAlloc);

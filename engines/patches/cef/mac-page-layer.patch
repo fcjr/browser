@@ -1,0 +1,167 @@
+--- a/libcef/browser/osr/render_widget_host_view_osr.h
++++ b/libcef/browser/osr/render_widget_host_view_osr.h
+@@ -44,6 +44,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "content/browser/renderer_host/browser_compositor_view_mac.h"
++#include "ui/accelerated_widget_mac/accelerated_widget_mac.h"
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -99,6 +100,9 @@
+     : public content::RenderWidgetHostViewBase,
+       public content::RenderFrameMetadataProvider::Observer,
+       public ui::CompositorDelegate,
++#if BUILDFLAG(IS_MAC)
++      public ui::AcceleratedWidgetMacNSView,
++#endif
+       public content::TextInputManager::Observer,
+       public ui::GestureProviderClient {
+  public:
+@@ -429,6 +433,13 @@
+ 
+   int frame_rate_threshold_us_ = 0;
+ 
++#if BUILDFLAG(IS_MAC)
++  void AcceleratedWidgetCALayerParamsUpdated(gfx::CALayerParams params) override;
++  void PublishLayerContext(uint32_t context_id);
++  std::unique_ptr<ui::AcceleratedWidgetMac> layer_widget_;
++  uint64_t layer_tab_ = 0;
++  uint32_t layer_context_ = 0;
++#endif
+   std::unique_ptr<ui::Compositor> compositor_;
+   std::unique_ptr<content::DelegatedFrameHost> delegated_frame_host_;
+   std::unique_ptr<content::DelegatedFrameHostClient>
+--- a/libcef/browser/osr/render_widget_host_view_osr.cc
++++ b/libcef/browser/osr/render_widget_host_view_osr.cc
+@@ -15,6 +15,7 @@
+ #include "base/memory/ptr_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/notimplemented.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/trace_event/trace_event.h"
+ #include "cc/base/switches.h"
+@@ -258,7 +259,22 @@
+       context_factory->AllocateFrameSinkId(), context_factory,
+       base::SingleThreadTaskRunner::GetCurrentDefault(),
+       false /* enable_pixel_canvas */, use_external_begin_frame);
+-  compositor_->SetAcceleratedWidget(gfx::kNullAcceleratedWidget);
++  auto widget_id = gfx::kNullAcceleratedWidget;
++#if BUILDFLAG(IS_MAC)
++  // Only the embedder can opt a top-level OSR page into native presentation.
++  if (use_shared_texture_ && !parent_host_view_ && browser_impl_ &&
++      !external_begin_frame_enabled_) {
++    const auto extra = browser_impl_->browser_info()->extra_info();
++    if (extra && base::StringToUint64(
++                     extra->GetString("browser.layer_tab").ToString(),
++                     &layer_tab_) && layer_tab_) {
++      layer_widget_ = std::make_unique<ui::AcceleratedWidgetMac>();
++      layer_widget_->SetNSView(this);
++      widget_id = layer_widget_->accelerated_widget();
++    }
++  }
++#endif
++  compositor_->SetAcceleratedWidget(widget_id);
+ 
+   compositor_->SetDelegate(this);
+   compositor_->SetRootLayer(root_layer_.get());
+@@ -330,6 +346,12 @@
+   host_display_client_ = nullptr;
+ 
+   compositor_.reset(nullptr);
++#if BUILDFLAG(IS_MAC)
++  if (layer_widget_) {
++    layer_widget_->ResetNSView();
++    layer_widget_.reset();
++  }
++#endif
+ }
+ 
+ // Called for full-screen widgets.
+@@ -435,6 +457,12 @@
+   }
+ 
+   if (!content::GpuDataManagerImpl::GetInstance()->IsGpuCompositingDisabled()) {
++#if BUILDFLAG(IS_MAC)
++    // Viz owns the live layer tree. Only use video capture as a fallback.
++    if (layer_widget_ && !video_consumer_) {
++      return;
++    }
++#endif
+     // Start generating frames when we're visible and at the correct size.
+     if (!video_consumer_) {
+       video_consumer_ =
+@@ -452,6 +480,10 @@
+   }
+ 
+   is_showing_ = false;
++#if BUILDFLAG(IS_MAC)
++  // Republish when returning from the back-forward cache.
++  layer_context_ = 0;
++#endif
+ 
+   if (browser_impl_) {
+     browser_impl_->CancelContextMenu();
+@@ -1135,7 +1167,7 @@
+ std::unique_ptr<viz::HostDisplayClient>
+ CefRenderWidgetHostViewOSR::CreateHostDisplayClient() {
+   host_display_client_ =
+-      new CefHostDisplayClientOSR(this, gfx::kNullAcceleratedWidget);
++      new CefHostDisplayClientOSR(this, compositor_->widget());
+   host_display_client_->SetActive(true);
+   return base::WrapUnique(host_display_client_.get());
+ }
+@@ -1747,6 +1779,31 @@
+ }
+ #endif  // BUILDFLAG(IS_MAC)
+ 
++#if BUILDFLAG(IS_MAC)
++void CefRenderWidgetHostViewOSR::AcceleratedWidgetCALayerParamsUpdated(
++    gfx::CALayerParams params) {
++  if (!is_showing_ || !browser_impl_) {
++    return;
++  }
++  if (!params.ca_context_id) {
++    if (!video_consumer_) {
++      video_consumer_ =
++          std::make_unique<CefVideoConsumerOSR>(this, use_shared_texture_);
++      UpdateFrameRate();
++    }
++    return;
++  }
++  video_consumer_.reset();
++  if (layer_context_ != params.ca_context_id) {
++    layer_context_ = params.ca_context_id;
++    PublishLayerContext(layer_context_);
++  }
++  if (hold_resize_ && params.pixel_size == SizeInPixels()) {
++    ReleaseResizeHold();
++  }
++}
++#endif
++
+ void CefRenderWidgetHostViewOSR::OnPaint(const gfx::Rect& damage_rect,
+                                          const gfx::Size& pixel_size,
+                                          const void* pixels) {
+--- a/libcef/browser/osr/browser_platform_delegate_osr_mac.mm
++++ b/libcef/browser/osr/browser_platform_delegate_osr_mac.mm
+@@ -5,6 +5,18 @@
+ #include "cef/libcef/browser/osr/browser_platform_delegate_osr_mac.h"
+ 
+ #include <utility>
++
++#import <AppKit/AppKit.h>
++#include "cef/libcef/browser/osr/render_widget_host_view_osr.h"
++
++@protocol BrowserPageHost
++- (void)browserSetLayerContext:(uint32_t)context forTab:(uint64_t)tab;
++@end
++
++void CefRenderWidgetHostViewOSR::PublishLayerContext(uint32_t context_id) {
++  [(id<BrowserPageHost>)NSApp browserSetLayerContext:context_id
++                                             forTab:layer_tab_];
++}
+ 
+ CefBrowserPlatformDelegateOsrMac::CefBrowserPlatformDelegateOsrMac(
+     std::unique_ptr<CefBrowserPlatformDelegateNative> native_delegate,

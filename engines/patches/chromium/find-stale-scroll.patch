@@ -1,0 +1,31 @@
+--- a/third_party/blink/renderer/core/editing/finder/text_finder.cc
++++ b/third_party/blink/renderer/core/editing/finder/text_finder.cc
+@@ -177,6 +177,12 @@
+ void TextFinder::InitNewSession(const mojom::blink::FindOptions& options) {
+   should_locate_active_rect_ = false;
+   CancelPendingScopingEffort();
++  // A search that moves to another frame must not leave a scroll behind here.
++  // It could run after that frame's own scroll and undo it. A forced search
++  // keeps its match, and so its scroll.
++  if (!options.force) {
++    scroll_task_.Cancel();
++  }
+   if (!options.find_match) {
+     // This gets called in FindInternal if a match is found, but FindInternal
+     // doesn't run when find_match is false, so we need to do it here in case
+@@ -262,6 +268,7 @@
+       &wrapped_around);
+ 
+   if (!active_match_) {
++    scroll_task_.Cancel();
+     if (current_active_match_frame_ && options.new_session)
+       should_locate_active_rect_ = true;
+     // In an existing session the next active match might not be in
+@@ -463,6 +470,7 @@
+ 
+ void TextFinder::StopFindingAndClearSelection() {
+   CancelPendingScopingEffort();
++  scroll_task_.Cancel();
+ 
+   // Remove all markers for matches found and turn off the highlighting.
+   OwnerFrame().GetFrame()->GetDocument()->Markers().RemoveMarkersOfTypes(

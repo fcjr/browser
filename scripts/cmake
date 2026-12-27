@@ -1,0 +1,8 @@
+#!/bin/sh
+# Prefer normal system tools. Accept a repository-local tool installation too.
+set -eu
+tools="$(dirname "$0")/../deps/tools/bin"
+if ! command -v cmake >/dev/null || ! command -v ninja >/dev/null; then
+    export PATH="$tools:$PATH"
+fi
+exec cmake "$@"

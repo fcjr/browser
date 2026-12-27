@@ -1,0 +1,45 @@
+--- a/cc/layers/tile_size_calculator.cc
++++ b/cc/layers/tile_size_calculator.cc
+@@ -6,12 +6,15 @@
+ 
+ #include <algorithm>
+ 
++#include "base/feature_list.h"
+ #include "cc/base/math_util.h"
+ #include "cc/layers/picture_layer_impl.h"
+ #include "cc/trees/layer_tree_impl.h"
+ 
+ namespace cc {
+ namespace {
++
++BASE_FEATURE(kBrowserLargerGpuTiles, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ // When making odd-sized tiles, round them up to increase the chances
+ // of using the same tile size.
+@@ -76,6 +79,26 @@
+     divisor = 2;
+   if (content_bounds.width() <= base_tile_size.width() / 4)
+     divisor = 1;
++  // Encoding, submitting and presenting a separate surface for each strip
++  // can dominate a repaint. Prefer one or two strips per viewport when the
++  // actual padded tile fits the budget. Keep upstream's smaller tiles on
++  // large displays and respect the texture limits and minimum height.
++  if (divisor > 1 && base::FeatureList::IsEnabled(kBrowserLargerGpuTiles)) {
++    // 16 MiB of pixels for BGRA8 (32 MiB for RGBA16F), excluding row padding.
++    constexpr int kPixelBudget = 4 * 1024 * 1024;
++    for (int strips = 1; strips < divisor; strips *= 2) {
++      const int height =
++          MathUtil::UncheckedRoundUp(base_tile_size.height(), strips) / strips;
++      const gfx::Size candidate =
++          AdjustGpuTileSize(tile_width, height, max_tile_size,
++                            min_height_for_gpu_raster_tile);
++      if (candidate.GetCheckedArea().ValueOrDefault(kPixelBudget + 1) <=
++          kPixelBudget) {
++        return candidate;
++      }
++    }
++  }
++
+   int tile_height =
+       MathUtil::UncheckedRoundUp(base_tile_size.height(), divisor) / divisor;
+ 

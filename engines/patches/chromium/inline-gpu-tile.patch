@@ -1,0 +1,100 @@
+--- a/cc/tiles/tile_manager.cc
++++ b/cc/tiles/tile_manager.cc
+@@ -35,6 +35,7 @@
+ #include "cc/base/histograms.h"
+ #include "cc/layers/picture_layer_impl.h"
+ #include "cc/paint/display_item_list.h"
++#include "cc/paint/paint_op_buffer_iterator.h"
+ #include "cc/raster/paint_worklet_image_provider.h"
+ #include "cc/raster/playback_image_provider.h"
+ #include "cc/raster/raster_buffer.h"
+@@ -55,6 +56,43 @@
+ 
+ namespace cc {
+ namespace {
++
++BASE_FEATURE(kBrowserInlineGpuTile, base::FEATURE_DISABLED_BY_DEFAULT);
++
++// Bound compositor work by accepting only simple geometry. In particular,
++// never decode an image, resolve a font, run a filter or serialize a path.
++bool IsSimpleGpuTile(const PaintOpBuffer& ops) {
++  for (const auto& op : ops) {
++    switch (op.GetType()) {
++      case PaintOpType::kSave:
++      case PaintOpType::kRestore:
++      case PaintOpType::kTranslate:
++      case PaintOpType::kScale:
++      case PaintOpType::kConcat:
++      case PaintOpType::kSetMatrix:
++      case PaintOpType::kClipRect:
++      case PaintOpType::kClipRRect:
++      case PaintOpType::kDrawColor:
++        break;
++      case PaintOpType::kDrawRect:
++      case PaintOpType::kDrawIRect:
++      case PaintOpType::kDrawRRect:
++      case PaintOpType::kDrawOval:
++        if (!static_cast<const PaintOpWithFlags&>(op)
++                 .flags.CanConvertToCorePaintFlags()) {
++          return false;
++        }
++        break;
++      case PaintOpType::kDrawRecord:
++        if (!IsSimpleGpuTile(static_cast<const DrawRecordOp&>(op).record.buffer()))
++          return false;
++        break;
++      default:
++        return false;
++    }
++  }
++  return true;
++}
+ 
+ perfetto::NamedTrack GetTracingTrack(const TileManager* tile_manager) {
+   return perfetto::NamedTrack::FromPointer("cc::TileManager", tile_manager);
+@@ -1281,7 +1319,8 @@
+ 
+   DCHECK(did_check_for_completed_tasks_since_last_schedule_tasks_);
+ 
+-  if (!has_scheduled_tile_tasks_) {
++  const bool was_idle = !has_scheduled_tile_tasks_;
++  if (was_idle) {
+     TRACE_EVENT_BEGIN("cc", "ScheduledTasks", GetTracingTrack(this));
+   }
+ 
+@@ -1416,6 +1455,35 @@
+   // ScheduleTasks to prevent usage from rising above limits.
+   resource_pool_->ReduceResourceUsage();
+   image_controller_.ReduceMemoryUsage();
++
++  // A single new GPU tile blocking activation can encode its commands here
++  // without a worker round trip. Require an idle graph and a pending tile:
++  // completing an active tile could request a redraw inside ScheduleTasks.
++  // Keep the normal posted activation/draw notifications below.
++  if (was_idle && use_gpu_rasterization_ && graph_.nodes.size() == 1 &&
++      tiles_that_need_to_be_rasterized.size() == 1 &&
++      required_for_activate_count == 1 && required_for_draw_count == 0 &&
++      global_state_.tree_priority != SMOOTHNESS_TAKES_PRIORITY &&
++      base::FeatureList::IsEnabled(kBrowserInlineGpuTile)) {
++    const auto& item = tiles_that_need_to_be_rasterized.front();
++    const auto& list = item.raster_source()->GetDisplayItemList();
++    scoped_refptr<TileTask> task = item.tile()->raster_task_;
++    if (item.tile()->tiling()->tree() == WhichTree::PENDING_TREE &&
++        task->dependencies().empty() && !task->external_dependent() &&
++        task->state().IsNew() && list->TotalOpCount() <= 16 &&
++        list->OpBytesUsed() <= 4096 && IsSimpleGpuTile(list->paint_op_buffer())) {
++      TRACE_EVENT0("gpu", "TileManager::InlineGpuTile");
++      graph_.Reset();
++      required_for_activate_count = 0;
++      all_count = 0;
++      task->state().DidSchedule();
++      task->state().DidStart();
++      task->RunOnWorkerThread();
++      task->state().DidFinish();
++      task->OnTaskCompleted();
++      task->DidComplete();
++    }
++  }
+ 
+   bool only_completion_tasks = graph_.nodes.empty();
+   // Insert nodes for our task completion tasks. We enqueue these using

@@ -1,0 +1,39 @@
+--- a/cc/raster/gpu_raster_buffer_provider.cc
++++ b/cc/raster/gpu_raster_buffer_provider.cc
+@@ -12,6 +12,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/feature_list.h"
+ #include "base/logging.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/rand_util.h"
+@@ -41,6 +42,10 @@
+ 
+ namespace cc {
+ 
++namespace {
++BASE_FEATURE(kBrowserEarlyRasterFlush, base::FEATURE_DISABLED_BY_DEFAULT);
++}  // namespace
++
+ GpuRasterBufferProvider::RasterBufferImpl::RasterBufferImpl(
+     GpuRasterBufferProvider* client,
+     const ResourcePool::InUsePoolResource& in_use_resource,
+@@ -185,6 +190,17 @@
+ 
+ void GpuRasterBufferProvider::FlushTileRasterGraphiteCommands() {
+   if (!should_flush_tile_raster_commands_) {
++    // This worker runs once per nonempty tile batch. Ship the queued ordering
++    // barriers while the compositor activates the tree, so the GPU can raster
++    // in parallel. This is an asynchronous channel flush, not a GPU wait.
++    // Keep normal sync token verification at submission and leave platforms
++    // with deferred Graphite submission on their original path.
++    if (base::FeatureList::IsEnabled(kBrowserEarlyRasterFlush)) {
++      TRACE_EVENT0("gpu", "GpuRasterBufferProvider::EarlyRasterFlush");
++      viz::RasterContextProvider::ScopedRasterContextLock lock(
++          worker_context_provider_);
++      worker_context_provider_->ContextSupport()->FlushPendingWork();
++    }
+     return;
+   }
+ 

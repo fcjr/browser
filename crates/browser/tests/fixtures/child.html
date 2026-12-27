@@ -1,0 +1,13 @@
+<!doctype html>
+<style>
+body { margin:0; height:1000px; width:600px }
+textarea { display:block; width:180px; height:36px }
+#pane { height:22px; width:100px; overflow:auto }
+</style>
+<textarea id="note"></textarea>
+<div id="pane"><div style="height:500px"></div></div>
+<script>
+const note = document.getElementById("note"), pane = document.getElementById("pane");
+note.oninput = () => setTimeout(() => {scrollTo(17, 200); pane.scrollTop = 99}, 80);
+setInterval(() => parent.postMessage([note.value || "-", scrollX, scrollY, pane.scrollTop].join(","), "*"), 50);
+</script>

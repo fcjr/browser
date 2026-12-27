@@ -1,0 +1,155 @@
+--- a/libcef/browser/alloy/alloy_browser_host_impl.h
++++ b/libcef/browser/alloy/alloy_browser_host_impl.h
+@@ -280,6 +280,9 @@
+  private:
+   friend class CefBrowserPlatformDelegateAlloy;
+ 
++  bool Navigate(const content::OpenURLParams& params) override;
++  std::string browser_session_;
++
+   static CefRefPtr<AlloyBrowserHostImpl> CreateInternal(
+       const CefBrowserSettings& settings,
+       CefRefPtr<CefClient> client,
+--- a/libcef/browser/alloy/alloy_browser_host_impl.cc
++++ b/libcef/browser/alloy/alloy_browser_host_impl.cc
+@@ -12,7 +12,9 @@
+ #include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
++#include "base/json/json_reader.h"
+ #include "base/notimplemented.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "cef/libcef/browser/alloy/browser_platform_delegate_alloy.h"
+ #include "cef/libcef/browser/audio_capturer.h"
+ #include "cef/libcef/browser/browser_context.h"
+@@ -48,7 +50,14 @@
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/render_view_host.h"
+ #include "content/public/browser/render_widget_host.h"
++#include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/navigation_entry_restore_context.h"
++#include "content/public/browser/restore_type.h"
+ #include "content/public/browser/web_contents.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "third_party/blink/public/common/history/session_history_constants.h"
++#include "third_party/blink/public/common/page_state/page_state.h"
++#include "third_party/blink/public/common/page_state/page_state_serialization.h"
+ #include "content/public/common/url_constants.h"
+ #include "extensions/common/constants.h"
+ #include "net/base/net_errors.h"
+@@ -57,6 +66,71 @@
+ using content::KeyboardEventProcessingResult;
+ 
+ namespace {
++
++// Build clean top-frame entries. Never import serialized renderer state,
++// request bodies, form fields, cookies or opaque origin information.
++bool RestoreSession(content::WebContents* contents,
++                    const GURL& requested,
++                    const std::string& session) {
++  auto data = base::JSONReader::ReadDict(session, base::JSON_PARSE_RFC);
++  if (!data || !contents) {
++    return false;
++  }
++  const auto* items = data->FindList("entries");
++  const int index = data->FindInt("index").value_or(-1);
++  if (!items || items->size() > blink::kMaxSessionHistoryEntries ||
++      index < 0 || static_cast<size_t>(index) >= items->size()) {
++    return false;
++  }
++  auto& controller = contents->GetController();
++  if (controller.GetEntryCount() != 1 || controller.GetPendingEntry()) {
++    return false;
++  }
++  // The only possible predecessor is the extension readiness page.
++  auto* previous = controller.GetLastCommittedEntry();
++  const bool bootstrap = !previous->IsInitialEntry();
++  if (bootstrap && !previous->GetURL().SchemeIs("chrome-extension")) {
++    return false;
++  }
++  std::vector<std::unique_ptr<content::NavigationEntry>> entries;
++  auto context = content::NavigationEntryRestoreContext::Create();
++  for (const auto& item : *items) {
++    const auto* info = item.GetIfDict();
++    const auto* spec = info ? info->FindString("url") : nullptr;
++    if (!spec) {
++      return false;
++    }
++    GURL url(*spec);
++    if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS() ||
++        url.has_username() || url.has_password()) {
++      return false;
++    }
++    auto entry = content::NavigationController::CreateNavigationEntry(
++        url, content::Referrer(), std::nullopt, std::nullopt,
++        ui::PAGE_TRANSITION_RELOAD, false, std::string(),
++        contents->GetBrowserContext(), nullptr);
++    blink::ExplodedPageState state;
++    state.top.url_string = base::UTF8ToUTF16(url.spec());
++    state.top.scroll_offset = gfx::Point(info->FindInt("x").value_or(0),
++                                        info->FindInt("y").value_or(0));
++    state.top.did_save_scroll_or_scale_state = !state.top.scroll_offset.IsOrigin();
++    std::string encoded;
++    blink::EncodePageState(state, &encoded);
++    entry->SetPageState(blink::PageState::CreateFromEncodedData(encoded),
++                        context.get());
++    entries.push_back(std::move(entry));
++  }
++  if (entries[index]->GetURL() != requested) {
++    return false;
++  }
++  controller.Restore(index + static_cast<int>(bootstrap),
++                     content::RestoreType::kRestored, &entries);
++  if (bootstrap) {
++    controller.RemoveEntryAtIndex(0);
++  }
++  controller.LoadIfNecessary();
++  return true;
++}
+ 
+ static constexpr base::TimeDelta kRecentlyAudibleTimeout = base::Seconds(2);
+ 
+@@ -113,6 +187,16 @@
+       CefBrowserPlatformDelegate::Create(create_params);
+   CHECK(platform_delegate);
+ 
++  // Keep the embedder's history in the browser process. Ordinary extra_info
++  // is also passed to renderers, including cross-origin frames.
++  std::string session;
++  if (create_params.extra_info &&
++      create_params.extra_info->HasKey("browser.session")) {
++    session = create_params.extra_info->GetString("browser.session");
++    create_params.extra_info = create_params.extra_info->Copy(false);
++    create_params.extra_info->Remove("browser.session");
++  }
++
+   // Expect runtime style to match.
+   CHECK(platform_delegate->IsAlloyStyle());
+ 
+@@ -141,6 +225,7 @@
+   GURL url = url_util::MakeGURL(create_params.url, /*fixup=*/true);
+ 
+   if (!url.is_empty()) {
++    browser->browser_session_ = std::move(session);
+     content::OpenURLParams params(url, content::Referrer(),
+                                   WindowOpenDisposition::kCurrentTab,
+                                   CefFrameHostImpl::kPageTransitionExplicit,
+@@ -149,6 +234,18 @@
+   }
+ 
+   return browser.get();
++}
++
++bool AlloyBrowserHostImpl::Navigate(const content::OpenURLParams& params) {
++  // uBlock may load its own blank page first. Consume the snapshot once,
++  // only for the expected web navigation after the network filter is ready.
++  if (!browser_session_.empty() && !params.url.SchemeIs("chrome-extension")) {
++    auto session = std::exchange(browser_session_, {});
++    if (RestoreSession(GetWebContents(), params.url, session)) {
++      return true;
++    }
++  }
++  return CefBrowserHostBase::Navigate(params);
+ }
+ 
+ // static

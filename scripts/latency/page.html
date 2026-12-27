@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Input latency test</title>
+<style>
+  * { box-sizing: border-box }
+  html { scrollbar-width: none }
+  body { margin: 0; font: 16px system-ui; background: #f7f8fa; color: #28323e; position: relative; user-select: none }
+  main { width: 950px; margin: auto }
+  article { display: flex; gap: 1em; align-items: center; padding: 18px; border-radius: 12px; margin: 12px;
+            background: white; box-shadow: 0 1px 3px #0001 }
+  article::before { content: ""; height: 48px; width: 64px; border-radius: 6px; background: linear-gradient(45deg,#89a0bf,#476380) }
+  #stripes { position: absolute; left: 50%; top: 0; width: 130px; height: 100%;
+             background: repeating-linear-gradient(#186ed0 0px 67px,#ec7730 67px 134px) }
+  #marker { position: fixed; top: 22vh; height: 56vh; width: 130px; right: 50%;
+            border-radius: 14px 0 0 14px; background: #186ed0 }
+  #marker.on { background: #ec7730 }
+  #clock { position: fixed; top: 20%; height: 60%; width: 14px; left: calc(50% - 7px); background: #222 }
+  header { position: fixed; top: 0; left: 0; right: 0; background: white; padding: 20px;
+           text-align: center; font-size: 20px; font-weight: 600; box-shadow: 0 2px 7px #0001 }
+</style>
+<main></main><div id="stripes"></div><div id="marker"></div><div id="clock"></div>
+<header>Measuring input latency · Leave mouse and keyboard idle · Closes automatically</header>
+<script>
+  document.querySelector("main").innerHTML = Array.from({length: 320}, (_, i) =>
+    '<article>Article ' + i + ' · A page of scrollable text and cards</article>').join('');
+  history.scrollRestoration = 'manual';
+  scrollTo(0, 5200);
+  const pulse = document.querySelector('#clock'), marker = document.querySelector('#marker');
+  const flip = () => marker.classList.toggle('on');
+  addEventListener('pointerdown', flip);
+  addEventListener('keydown', e => { if (e.code === 'KeyA' && !e.repeat) flip(); });
+
+  // Check cadence and marker placement, then let the compositor go idle.
+  let start, n = 0;
+  function calibrate(t) {
+    start ??= t;
+    pulse.style.background = (++n % 2 ? '#fff' : '#222');
+    if (t - start < 3200) requestAnimationFrame(calibrate);
+  }
+  requestAnimationFrame(calibrate);
+  if (location.protocol === 'http:') fetch('/viewport/' + innerWidth + 'x' + innerHeight + '@' + devicePixelRatio);
+</script>

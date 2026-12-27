@@ -1,0 +1,35 @@
+[package]
+name = "browser"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+hot = ["rune/hot"]
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "17f3599fc31c8a31ad2cde8cc20824ce45840d9a" }
+url = "2"
+psl = "2"
+dirs = "6"
+rusqlite = { version = "0.43", features = ["bundled"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+sha2 = "0.10"
+tempfile = "3"
+serde.workspace = true
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+serde_json.workspace = true
+browser-protocol = { path = "../protocol" }
+x509-parser = "0.18.1"
+ureq = "3"
+base64 = "0.23.1"
+
+[package.metadata.rune.dev]
+patch = ["src/**/*.rs"]
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+zune-jpeg = "0.5.15"

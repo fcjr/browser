@@ -1,0 +1,55 @@
+[workspace]
+members = ["crates/*"]
+default-members = ["crates/browser"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+publish = false
+version = "0.1.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.rune-hot]
+inherits = "dev"
+incremental = true
+
+# Keep the editable UI hot-patchable. Optimize the stable parts of Rune that
+# lay out and present every intermediate window size during a native drag.
+[profile.dev.package.rune-runtime]
+opt-level = 2
+
+[profile.dev.package.rune-runtime-paint]
+opt-level = 2
+
+[profile.dev.package.rune-layout]
+opt-level = 2
+
+[profile.dev.package.rune-host]
+opt-level = 2
+
+# Dispatch AppKit events and Rune input handlers promptly in development.
+[profile.dev.package.rune-window]
+opt-level = 2
+
+[profile.dev.package.rune-el]
+opt-level = 2
+
+# Keep chrome rendering from blocking delivery of the next page input.
+[profile.dev.package.rune-render-core]
+opt-level = 2
+
+[profile.dev.package.rune-gpu]
+opt-level = 2
+
+[profile.dev.package.rune-paint]
+opt-level = 2
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3

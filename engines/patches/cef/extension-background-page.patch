@@ -1,0 +1,25 @@
+--- a/libcef/browser/browser_info_manager.cc
++++ b/libcef/browser/browser_info_manager.cc
+@@ -26,6 +26,7 @@
+ #include "content/public/browser/web_ui.h"
+ #include "content/public/browser/web_ui_controller.h"
+ #include "content/public/common/url_constants.h"
++#include "extensions/browser/view_type_utils.h"
+ 
+ namespace {
+ 
+@@ -624,6 +625,14 @@
+   }
+ 
+   auto* web_contents = content::WebContents::FromRenderFrameHost(rfh);
++  // A background page belongs to ExtensionHost and never receives a
++  // CefBrowser. Resolve the renderer's synchronous lookup immediately so
++  // its listeners can register before the first page sends a message.
++  if (extensions::GetViewType(rfh) ==
++      extensions::mojom::ViewType::kExtensionBackgroundPage) {
++    return true;
++  }
++
+   if (WebUIContentsPreloadState::FromWebContents(web_contents)) {
+     // WebUIContentsPreloadManager creates non-tab contents for Chrome UI
+     // (omnibox popups, side panels, etc). The marker is set before navigation,

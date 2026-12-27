@@ -1,0 +1,119 @@
+--- a/libcef/browser/context.cc
++++ b/libcef/browser/context.cc
+@@ -4,7 +4,10 @@
+ 
+ #include "cef/libcef/browser/context.h"
+ 
++#include <algorithm>
+ #include <memory>
++
++#include "base/command_line.h"
+ 
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+@@ -19,6 +22,18 @@
+ #include "cef/libcef/common/cef_switches.h"
+ #include "chrome/browser/browser_process_impl.h"
+ #include "components/network_session_configurator/common/network_switches.h"
++#include "chrome/browser/profiles/profile.h"
++#include "extensions/browser/api/declarative_net_request/rules_monitor_service.h"
++#include "extensions/browser/api/declarative_net_request/ruleset_manager.h"
++#include "extensions/browser/extension_host.h"
++#include "extensions/browser/extension_registry.h"
++#include "extensions/browser/extension_system.h"
++#include "extensions/browser/extension_user_script_loader.h"
++#include "extensions/browser/process_manager.h"
++#include "extensions/browser/user_script_manager.h"
++#include "extensions/common/api/declarative_net_request/dnr_manifest_data.h"
++#include "extensions/common/manifest_handlers/background_info.h"
++#include "extensions/common/manifest_handlers/content_scripts_handler.h"
+ #include "ui/base/ui_base_switches.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -30,6 +45,72 @@
+ #endif
+ 
+ namespace {
++
++// The embedded client can create a tab as soon as OnContextInitialized
++// fires. Do not let that first navigation race unpacked extension startup.
++bool UnpackedExtensionsReady() {
++  const auto paths = base::CommandLine::ForCurrentProcess()
++                         ->GetSwitchValueNative("load-extension");
++  if (paths.empty()) {
++    return true;
++  }
++  const size_t expected = 1 + std::ranges::count(paths, ',');
++  auto* profile = CefRequestContextImpl::GetProfile(nullptr)->GetOriginalProfile();
++  auto* system = extensions::ExtensionSystem::Get(profile);
++  if (!system->is_ready()) {
++    return false;
++  }
++  auto* registry = extensions::ExtensionRegistry::Get(profile);
++  size_t ready = 0;
++  for (const auto& ext : registry->ready_extensions()) {
++    if (!extensions::Manifest::IsUnpackedLocation(ext->location())) {
++      continue;
++    }
++    if (extensions::BackgroundInfo::HasPersistentBackgroundPage(ext.get())) {
++      auto* host = extensions::ProcessManager::Get(profile)
++                       ->GetBackgroundHostForExtension(ext->id());
++      if (!host || !host->has_loaded_once()) {
++        return false;
++      }
++    }
++    if (!extensions::ContentScriptsInfo::GetContentScripts(ext.get()).empty() &&
++        !system->user_script_manager()
++             ->GetUserScriptLoaderForExtension(ext->id())
++             ->initial_load_complete()) {
++      return false;
++    }
++    namespace dnr = extensions::declarative_net_request;
++    for (const auto& rules : dnr::DNRManifestData::GetRulesets(*ext)) {
++      if (rules.enabled && !dnr::RulesMonitorService::Get(profile)
++                                ->ruleset_manager()
++                                ->GetExtensionsWithRulesets()
++                                .contains(ext->id())) {
++        return false;
++      }
++    }
++    ++ready;
++  }
++  return ready == expected;
++}
++
++void NotifyWhenReady(CefRefPtr<CefApp> app, base::TimeTicks deadline) {
++  if (!CONTEXT_STATE_VALID()) {
++    return;
++  }
++  if (!UnpackedExtensionsReady()) {
++    if (base::TimeTicks::Now() >= deadline) {
++      LOG(ERROR) << "Unpacked extension startup failed. Canceling navigation.";
++      CefQuitMessageLoop();
++      return;
++    }
++    CEF_POST_DELAYED_TASK(
++        CEF_UIT, base::BindOnce(&NotifyWhenReady, std::move(app), deadline), 10);
++    return;
++  }
++  if (auto handler = app->GetBrowserProcessHandler()) {
++    handler->OnContextInitialized();
++  }
++}
+ 
+ CefContext* g_context = nullptr;
+ 
+@@ -550,11 +631,8 @@
+     auto impl = static_cast<CefRequestContextImpl*>(request_context.get());
+     impl->ExecuteWhenBrowserContextInitialized(base::BindOnce(
+         [](CefRefPtr<CefApp> app) {
+-          CefRefPtr<CefBrowserProcessHandler> handler =
+-              app->GetBrowserProcessHandler();
+-          if (handler) {
+-            handler->OnContextInitialized();
+-          }
++          NotifyWhenReady(std::move(app),
++                          base::TimeTicks::Now() + base::Seconds(10));
+         },
+         application_));
+   }

@@ -1,0 +1,37 @@
+--- a/cc/cc.gni
++++ b/cc/cc.gni
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/compiler/compiler.gni")
+ import("//testing/test.gni")
+ 
+ cc_remove_configs = []
+@@ -20,6 +21,12 @@
+     }
+     configs -= cc_remove_configs
+     configs += cc_add_configs
++
++    # Cross-file optimization for the profiled CEF build's rendering path.
++    if (is_mac && current_cpu == "arm64" && use_lld && !is_component_build &&
++        !is_debug && !use_thin_lto && chrome_pgo_phase == 2) {
++      cflags_cc = [ "-flto=thin" ]
++    }
+   }
+ }
+ 
+--- a/skia/BUILD.gn
++++ b/skia/BUILD.gn
+@@ -1253,6 +1253,11 @@
+   # If a source set contains only sources and no public files, then dependents
+   # can include any file from sources.
+   skia_source_set("skia_graphite_private") {
++    # Cross-file optimization for the profiled CEF build's rendering path.
++    if (is_mac && current_cpu == "arm64" && use_lld && !is_component_build &&
++        !is_debug && !use_thin_lto && chrome_pgo_phase == 2) {
++      cflags_cc = [ "-flto=thin" ]
++    }
+     sources = skia_graphite_sources + skia_graphite_precompile_sources +
+               skia_sksl_graphite_modules_sources
+     deps = [ "//gpu/config:workaround_list" ]
