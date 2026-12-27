@@ -161,6 +161,7 @@ page waits for layout so the host can convert to the target display scale.
 The [CEF patch](../engines/patches/cef/session-history.patch) consumes the
 saved stack in the browser process before handing creation metadata to
 renderers. It waits for the requested URL after the uBlock readiness page,
+which must finish loading first because a pending navigation blocks the restore,
 builds fresh Blink page states from eligible URLs and offsets and uses
 `NavigationController::Restore` to populate native history. The selected
 entry loads first. Other entries make no requests until traversal. Each

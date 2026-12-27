@@ -133,6 +133,13 @@ fn probe(id: TabId) {
         return;
     };
     if tab.ready {
+        // The last retry may still be loading the empty page. Chromium can't
+        // restore this tab's history until that finishes.
+        if browser.is_loading() != 0 && Instant::now() < tab.deadline {
+            WAITING.with_borrow_mut(|tabs| tabs.insert(id, tab));
+            schedule(id);
+            return;
+        }
         send(id, Event::UBlockReady, &[]);
         if let Some(frame) = browser.main_frame() {
             frame.load_url(Some(&tab.destination.as_str().into()));
