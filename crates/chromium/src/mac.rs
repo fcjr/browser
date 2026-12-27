@@ -27,6 +27,10 @@ pub fn bootstrap(args: &Args) -> (LibraryLoader, Option<Sandbox>) {
         }
         let root = dir.join("cef-dev");
         let app = root.join("chromium-host.app/Contents/MacOS/chromium-host");
+        // Hosts that start together after a rebuild would replace each other's
+        // copy. The first stages it. The lock ends with exec.
+        let lock = fs::File::create(dir.join("cef-dev.lock")).unwrap();
+        lock.lock().expect("lock the staged CEF host");
         let current = fs::metadata(&exe).unwrap().modified().unwrap();
         let staged = fs::read_to_string(root.join(".sdk")).ok();
         if staged.as_deref() != sdk
