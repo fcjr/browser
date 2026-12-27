@@ -193,7 +193,8 @@ function startRune(registry) {
       }
     }
     // Juggler waits for the page to answer every event, so a busy page holds up
-    // all later input. Gecko already keeps events in order, so just send them.
+    // all later input. Gecko already keeps mouse events in order, so just send
+    // them. Keys take another route and wait for the last click.
     mouse(type, x, y, button, clickCount, modifiers, done) {
       const rect = this.browser.getBoundingClientRect();
       this.win.synthesizeMouseEvent(
@@ -615,6 +616,10 @@ function startRune(registry) {
             this.dragged = new Promise((done) =>
               this.mouse(type, x, y, button, clickCount, modifiers, done),
             );
+          else if (press && !inTools)
+            this.clicked = new Promise((done) =>
+              this.mouse(type, x, y, button, clickCount, modifiers, done),
+            );
           else this.mouse(type, x, y, button, clickCount, modifiers);
           if (inTools) break;
           if (native) {
@@ -690,6 +695,14 @@ function startRune(registry) {
             }
             break;
           }
+          // A page paused in the debugger never answers the click. Don't let it
+          // hold up the click that resumes it.
+          if (this.clicked)
+            await Promise.race([
+              this.clicked,
+              new Promise((resolve) => setTimeout(resolve, 1000)),
+            ]);
+          this.clicked = null;
           for (const type of ["keydown", "keyup"])
             await this.handler["Page.dispatchKeyEvent"]({
               type,

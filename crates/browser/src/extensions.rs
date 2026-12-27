@@ -229,6 +229,12 @@ mod tests {
                 <script>
                 onload=onresize=()=>document.title=innerHeight<200?"docked":[navigator.userAgent.includes("Firefox/")?"gecko":"chromium",innerWidth,devicePixelRatio].join("/");
                 oninput=e=>document.title="typed/"+e.target.value+"/"+e.isTrusted;
+                // Stay busy from the first click until all 20 letters arrive.
+                const busy=()=>{
+                    for(const end=performance.now()+20;performance.now()<end;);
+                    if(document.querySelector("input").value.length<20)setTimeout(busy);
+                };
+                addEventListener("mousedown",busy,{once:true});
                 onscroll=()=>document.title="scrolled/"+scrollY;
                 </script>"#,
             ),
@@ -1031,10 +1037,17 @@ mod tests {
         });
         assert_eq!(s.tabs[0].url, s.tabs[1].url);
         let id = s.tab().id;
-        s.current(Action::Button(30, 20, false, Default::default()));
-        s.current(Action::Button(30, 20, true, Default::default()));
-        s.current(Action::Key(65, 97));
-        wait_for(&mut s, deadline, |s| s.tab().title == "typed/a/true");
+        // Each letter must wait for the click that focuses the field again.
+        for _ in 0..20 {
+            for y in [300, 20] {
+                s.current(Action::Button(30, y, false, Default::default()));
+                s.current(Action::Button(30, y, true, Default::default()));
+            }
+            s.current(Action::Key(65, 97));
+        }
+        wait_for(&mut s, deadline, |s| {
+            s.tab().title == format!("typed/{}/true", "a".repeat(20))
+        });
         let serial = s.tab().surface.latest().unwrap().id;
         s.current(Action::Wheel(50, 200, 0, -120));
         while !s.tab().title.starts_with("scrolled/")
@@ -1303,14 +1316,16 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[track_caller]
     fn wait_for(s: &mut crate::State, deadline: Instant, done: fn(&crate::State) -> bool) {
         while !done(s) {
             crate::drain(s);
             assert!(s.error.is_none(), "{:?}", s.error);
             assert!(
                 Instant::now() < deadline,
-                "title {} prompt {:?} crashed {}",
+                "title {} frame {:?} prompt {:?} crashed {}",
                 s.tab().title,
+                s.tab().surface.latest().map(|f| f.size),
                 s.tab().permission,
                 s.tab().crashed
             );
