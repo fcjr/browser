@@ -86,8 +86,16 @@ pub struct Preferences {
 pub struct Profile {
     pub root: PathBuf,
     pub label: String,
-    _lock: fs::File,
+    lock: fs::File,
     temporary: Option<TempDir>,
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        // A process that is just starting briefly shares this file, so closing
+        // it here may not release the lock.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Profile {
@@ -144,7 +152,7 @@ impl Profile {
         Ok(Self {
             root: path,
             label,
-            _lock: lock,
+            lock,
             temporary,
         })
     }
