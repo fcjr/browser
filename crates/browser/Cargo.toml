@@ -17,7 +17,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sha2 = "0.10"
 tempfile = "3"
 serde.workspace = true
-zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 serde_json.workspace = true
 browser-protocol = { path = "../protocol" }
 x509-parser = "0.18.1"
