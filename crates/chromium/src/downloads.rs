@@ -41,7 +41,6 @@ struct Entry {
     info: Download,
     // Dropping an unanswered callback cancels the download.
     consent: Option<BeforeDownloadCallback>,
-    control: Option<DownloadItemCallback>,
     path: Option<String>,
 }
 
@@ -50,6 +49,9 @@ struct Entry {
 #[derive(Default)]
 pub struct Transfers {
     entries: RefCell<HashMap<u32, Entry>>,
+    /// CEF offers these before it asks for a path. Keep them from the start, so
+    /// a cancel right after the answer still reaches Chromium.
+    controls: RefCell<HashMap<u32, DownloadItemCallback>>,
 }
 
 impl Transfers {
@@ -67,18 +69,24 @@ impl Transfers {
             }
             DownloadAction::Cancel => {
                 let entry = self.entries.borrow_mut().remove(&id);
+                let control = self.controls.borrow_mut().remove(&id);
                 if let Some(entry) = entry {
-                    cancel(tab, entry);
+                    cancel(tab, entry, control);
                 }
             }
             DownloadAction::Pause | DownloadAction::Resume => {
                 // CEF spins while pausing a download that has no path yet.
-                let control = self
+                let answered = self
                     .entries
                     .borrow()
                     .get(&id)
-                    .filter(|entry| entry.consent.is_none())
-                    .and_then(|entry| entry.control.clone());
+                    .is_some_and(|entry| entry.consent.is_none());
+                let control = self
+                    .controls
+                    .borrow()
+                    .get(&id)
+                    .filter(|_| answered)
+                    .cloned();
                 match control {
                     Some(control) if action == DownloadAction::Pause => control.pause(),
                     Some(control) => control.resume(),
@@ -92,18 +100,16 @@ impl Transfers {
     /// downloads run on. End them here so none can finish out of sight.
     pub fn close(&self, tab: TabId) {
         let entries = self.entries.take();
-        for entry in entries.into_values() {
-            cancel(tab, entry);
+        let mut controls = self.controls.take();
+        for (id, entry) in entries {
+            cancel(tab, entry, controls.remove(&id));
         }
     }
 }
 
-fn cancel(tab: TabId, entry: Entry) {
+fn cancel(tab: TabId, entry: Entry, control: Option<DownloadItemCallback>) {
     let Entry {
-        mut info,
-        consent,
-        control,
-        ..
+        mut info, consent, ..
     } = entry;
     if let Some(control) = control {
         control.cancel();
@@ -211,7 +217,7 @@ wrap_download_handler! {
             if waiting >= MAX_WAITING { return 1; }
             let info = describe(item, name, DownloadState::Waiting);
             let old = self.transfers.entries.borrow_mut().insert(id, Entry {
-                info: info.clone(), consent: Some(callback.clone()), control: None, path: None,
+                info: info.clone(), consent: Some(callback.clone()), path: None,
             });
             drop(old);
             send(self.tab, Event::Download(info), &[]);
@@ -222,6 +228,15 @@ wrap_download_handler! {
             callback: Option<&mut DownloadItemCallback>) {
             let Some(item) = item else { return };
             let id = item.id();
+            let ended = item.is_complete() != 0 || item.is_canceled() != 0;
+            let old = {
+                let mut controls = self.transfers.controls.borrow_mut();
+                match callback {
+                    Some(control) if !ended => controls.insert(id, control.clone()),
+                    _ => controls.remove(&id),
+                }
+            };
+            drop(old);
             let mut entries = self.transfers.entries.borrow_mut();
             let Some(entry) = entries.get_mut(&id) else { return };
             let state = if item.is_complete() != 0 {
@@ -239,11 +254,9 @@ wrap_download_handler! {
             };
             let info = describe(item, entry.info.name.clone(), state);
             entry.info = info.clone();
-            let old = std::mem::replace(&mut entry.control, callback.cloned());
-            let ended = matches!(info.state, DownloadState::Complete | DownloadState::Cancelled)
-                .then(|| entries.remove(&id));
+            let ended = ended.then(|| entries.remove(&id));
             drop(entries);
-            drop((old, ended));
+            drop(ended);
             send(self.tab, Event::Download(info), &[]);
         }
     }

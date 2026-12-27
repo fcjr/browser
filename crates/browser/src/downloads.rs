@@ -6,6 +6,7 @@ use rune::FileDialogOptions;
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    thread,
 };
 use tempfile::TempDir;
 
@@ -45,6 +46,16 @@ impl Saving {
 
     fn file(&self) -> PathBuf {
         self.folder.path().join("download")
+    }
+
+    /// Chromium can create the folder again just after it reports a cancel.
+    fn discard(self) {
+        let path = self.folder.path().to_owned();
+        drop(self);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(1));
+            let _ = fs::remove_dir_all(path);
+        });
     }
 
     fn publish(&self) -> io::Result<PathBuf> {
@@ -250,7 +261,9 @@ impl Downloads {
             }
             DownloadState::Cancelled => {
                 item.id = None;
-                item.saving = None;
+                if let Some(saving) = item.saving.take() {
+                    saving.discard();
+                }
             }
             _ => {}
         }

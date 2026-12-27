@@ -250,7 +250,7 @@ fn serve(socket: TcpStream, release: &AtomicBool, log: &Mutex<Vec<String>>) -> i
         )
     };
     let body: Vec<u8> = (0..BIG).map(byte).collect();
-    match path.as_str() {
+    match path.split('?').next().unwrap() {
         "/small" => write!(
             out,
             "HTTP/1.1 200 OK\r\n{}Content-Length: 5\r\n\r\nhello",
@@ -261,7 +261,7 @@ fn serve(socket: TcpStream, release: &AtomicBool, log: &Mutex<Vec<String>>) -> i
             "HTTP/1.1 200 OK\r\nContent-Type: application/x-chrome-extension\r\n\
              Connection: close\r\nContent-Length: 4\r\n\r\nCr24"
         ),
-        "/held" | "/broken" => {
+        "/held" | "/broken" | "/early" => {
             if start > 0 {
                 write!(
                     out,
@@ -469,7 +469,9 @@ fn live_downloads_need_consent_and_support_pause_resume_and_cancel() {
         state(s) == DownloadState::Cancelled
     });
     assert!(fs::read(&target).unwrap() == expected);
-    assert_eq!(names(folder.path()), ["big.bin", "report.txt"]);
+    wait(&mut s, "a clean folder", |_| {
+        names(folder.path()) == ["big.bin", "report.txt"]
+    });
 
     // A dropped connection continues from the partial file.
     let key = request(&mut s, &site, "/broken");
@@ -518,8 +520,21 @@ fn live_downloads_need_consent_and_support_pause_resume_and_cancel() {
         }
     ));
 
-    // Closing the page ends its download rather than hiding it.
+    // A cancel right behind the answer must reach Chromium too. Otherwise these
+    // take every connection to the site, and the next download never starts.
     site.release.store(false, Ordering::Relaxed);
+    let early = tempfile::tempdir().unwrap();
+    for n in 0..20 {
+        let key = request(&mut s, &site, &format!("/early?{n}"));
+        s.save_download(key, early.path().join("cancelled.bin"));
+        s.dismiss_download(key);
+        wait(&mut s, "a cancellation", |s| {
+            state(s) == DownloadState::Cancelled
+        });
+    }
+    wait(&mut s, "a clean folder", |_| names(early.path()).is_empty());
+
+    // Closing the page ends its download rather than hiding it.
     let key = request(&mut s, &site, "/held");
     s.save_download(key, folder.path().join("closed.bin"));
     wait(&mut s, "a partial file", |_| {
@@ -530,8 +545,7 @@ fn live_downloads_need_consent_and_support_pause_resume_and_cancel() {
     wait(&mut s, "a cancellation", |s| {
         state(s) == DownloadState::Cancelled
     });
-    assert_eq!(
-        names(folder.path()),
-        ["big.bin", "broken.bin", "report.txt"]
-    );
+    wait(&mut s, "a clean folder", |_| {
+        names(folder.path()) == ["big.bin", "broken.bin", "report.txt"]
+    });
 }
