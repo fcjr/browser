@@ -280,6 +280,10 @@ mod live {
         time::Instant,
     };
 
+    // Only a hang should reach this. Starting Firefox alone can take many
+    // seconds on a busy machine.
+    const LIMIT: Duration = Duration::from_secs(60);
+
     // The query is a script. The title reports what the page can see, and
     // what its first script saw before anything could arrive late.
     const PAGE: &str = r#"<!doctype html><title>loading</title><script>
@@ -354,6 +358,9 @@ mod live {
                         line.clear();
                     }
                     log.lock().unwrap().push(path.clone());
+                    if path.starts_with("/slow") {
+                        thread::sleep(Duration::from_secs(17));
+                    }
                     let path = path.split('?').next().unwrap();
                     let chip = format!(
                         "Set-Cookie: chip={}; Secure; HttpOnly; SameSite=None; Partitioned; Path=/\r\n",
@@ -454,7 +461,7 @@ mod live {
                     return page;
                 }
                 assert!(
-                    start.elapsed() < Duration::from_secs(8) && !self.s.tab().crashed,
+                    start.elapsed() < LIMIT && !self.s.tab().crashed,
                     "{what}: {title} error {:?} crashed {}",
                     self.s.error,
                     self.s.tab().crashed
@@ -531,7 +538,7 @@ mod live {
         t.s.open_in_engine(url.clone(), Engine::Chromium);
         t.s.reveal();
         let page = t.wait("Chromium copy", |_| true);
-        assert_eq!(page["first"]["local"], "switch");
+        assert_eq!(page["first"]["local"], "switch", "{page}");
         t.s.select(1);
         t.go("login", r#"localStorage.user = "quit""#);
         t.wait("Firefox wrote before quitting", |p| {
@@ -542,7 +549,7 @@ mod live {
         t.s = Test::state(t.root.path());
         t.s.open_tab(url.clone());
         let page = t.wait("Chromium restarted", |_| true);
-        assert_eq!(page["first"]["local"], "quit");
+        assert_eq!(page["first"]["local"], "quit", "{page}");
         assert!(sent(&page, "sid=server") && !sent(&page, "lang="), "{page}");
         // Firefox was closed for this deletion.
         t.go("logout", r#"localStorage.clear()"#);
@@ -556,6 +563,25 @@ mod live {
         crate::drain(&mut t.s);
         let page = t.wait("Firefox stayed clear", |_| true);
         assert_eq!(page["local"], json!({}));
+        t.s.shutdown(&mut crate::Tx::default());
+    }
+
+    #[test]
+    #[ignore = "waits for a slow loopback site in isolated Chromium and Firefox hosts"]
+    fn live_site_data_follows_a_slow_page() {
+        let _guard = crate::host::LIVE_TEST.lock().unwrap();
+        let mut t = Test::new();
+        t.go("page", r#"localStorage.user = "ada""#);
+        t.wait("Chromium wrote", |p| p["local"]["user"] == "ada");
+        let url = t.url("slow", "");
+        t.s.open_in_engine(url, Engine::Firefox);
+        t.s.reveal();
+        t.wait("Firefox opened", |p| p["first"]["local"] == "ada");
+        t.s.select(0);
+        t.go("page", r#"localStorage.user = "grace""#);
+        t.wait("Chromium wrote again", |p| p["local"]["user"] == "grace");
+        t.s.select(1);
+        t.wait("Firefox followed", |p| p["local"]["user"] == "grace");
         t.s.shutdown(&mut crate::Tx::default());
     }
 
@@ -617,7 +643,7 @@ mod live {
         let start = Instant::now();
         while t.s.firefox.is_some() {
             crate::drain(&mut t.s);
-            assert!(start.elapsed() < Duration::from_secs(8));
+            assert!(start.elapsed() < LIMIT);
             thread::sleep(Duration::from_millis(5));
         }
         t.go(

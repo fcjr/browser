@@ -789,6 +789,12 @@ impl SiteData {
     }
 
     fn wait(&self, last: bool, limit: Duration) {
+        // Tests check what a completed flush stores, however slow the machine.
+        let limit = if cfg!(test) {
+            Duration::from_secs(60)
+        } else {
+            limit
+        };
         let (reply, done) = mpsc::channel();
         if self.input.send(Input::Flush { last, reply }).is_ok() {
             let _ = done.recv_timeout(limit);

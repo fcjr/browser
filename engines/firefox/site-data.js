@@ -159,6 +159,7 @@ function startSiteData(emit) {
       );
       this.held = Date.now() + 15000;
       this.flushes = [];
+      this.loading = new Set();
       this.ready = new Promise((resolve) => (this.resolve = resolve));
       // A slow or stopped Chromium must not make Firefox unusable.
       this.timer = later(() => this.open(), 5000);
@@ -325,6 +326,7 @@ function startSiteData(emit) {
       const site = sites.get(origin);
       if (site && !site.leaving && (site.synced || site.skip)) {
         site.held = Date.now() + 15000;
+        site.loading.add(channel);
         return;
       }
       // The page's first script must already see the other engine's data.
@@ -336,7 +338,9 @@ function startSiteData(emit) {
           report(error);
         }
       };
-      Promise.all([seeded, enter(origin)]).then(resume, resume);
+      Promise.all([seeded, enter(origin)])
+        .then(() => sites.get(origin)?.loading.add(channel))
+        .then(resume, resume);
     } catch (error) {
       report(error);
     }
@@ -375,6 +379,10 @@ function startSiteData(emit) {
     const now = Date.now();
     for (const [origin, site] of sites) {
       if (open.has(origin)) site.held = Math.max(site.held, now + 5000);
+      // A slow server can take longer than that to send its page.
+      for (const channel of site.loading)
+        if (channel.isPending()) site.held = now + 15000;
+        else site.loading.delete(channel);
       if (site.held < now) site.leave();
       else site.poll().catch(report);
     }
