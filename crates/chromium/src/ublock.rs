@@ -64,7 +64,7 @@ pub fn begin(id: TabId, url: &str) -> Option<String> {
             Pending {
                 blank: blank.clone(),
                 destination: url.to_owned(),
-                deadline: Instant::now() + Duration::from_secs(30),
+                deadline: Instant::now() + Duration::from_secs(60),
                 ready: false,
                 probes: 0,
             },

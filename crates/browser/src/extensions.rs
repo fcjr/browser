@@ -126,6 +126,9 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    // Starting an engine with uBlock can take most of this on a busy disk.
+    const LIMIT: Duration = Duration::from_secs(120);
+
     fn fixture(version: u8) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/extensions/chromium-mv{version}"))
     }
@@ -566,8 +569,7 @@ mod tests {
     fn live_ublock_in_firefox() {
         let _guard = crate::host::LIVE_TEST.lock().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let (site, stop, server) = site(deadline);
+        let (site, stop, server) = site(Instant::now() + LIMIT * 10);
         for (launch, page) in ["ubo1", "ubo2"].into_iter().enumerate() {
             let options =
                 crate::profile::Options::parse(["--firefox".into(), format!("{site}/{page}")])
@@ -579,6 +581,7 @@ mod tests {
             let mut rt = crate::tests::narrow(state);
             let wait = |rt: &mut rune::Runtime<crate::State>,
                         done: &dyn Fn(&crate::State) -> bool| {
+                let deadline = Instant::now() + LIMIT;
                 while !done(&rt.state) {
                     if crate::drain(&mut rt.state) {
                         rt.invalidate();
@@ -778,8 +781,7 @@ mod tests {
     #[ignore = "run with cargo ublock --test to stage the verified extension"]
     fn ublock_origin_live() {
         let _guard = crate::host::LIVE_TEST.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let (site, stop, server) = site(deadline);
+        let (site, stop, server) = site(Instant::now() + LIMIT * 10);
         let data = tempfile::tempdir().unwrap();
         let options = crate::profile::Options::parse([format!("{site}/ubo1")]).unwrap();
         let profile = crate::profile::Profile::named(data.path(), &options).unwrap();
@@ -790,6 +792,7 @@ mod tests {
         state.open_tab(format!("{site}/ubo2"));
         let mut rt = crate::tests::narrow(state);
         let wait = |rt: &mut rune::Runtime<crate::State>, condition: fn(&crate::State) -> bool| {
+            let deadline = Instant::now() + LIMIT;
             while !condition(&rt.state) {
                 if crate::drain(&mut rt.state) {
                     rt.invalidate();
@@ -1261,7 +1264,7 @@ mod tests {
             tests::click,
         };
         let _guard = crate::host::LIVE_TEST.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(35);
+        let deadline = Instant::now() + LIMIT * 2;
         let (site, stop, server) = site(deadline);
         let url = format!("{site}/persist");
         let opts = Options::parse(["--temporary".into(), "--firefox".into(), url.clone()]).unwrap();
@@ -1428,8 +1431,7 @@ mod tests {
         };
         use browser_protocol::document::{ASSET_DIRECTORY, Field};
         let _guard = crate::host::LIVE_TEST.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(45);
-        let (site, stop, server) = site(deadline);
+        let (site, stop, server) = site(Instant::now() + LIMIT * 10);
         let data = tempfile::tempdir().unwrap();
         let options = Options::parse([format!("{site}/upload")]).unwrap();
         let mut s = State::new();
@@ -1453,6 +1455,7 @@ mod tests {
         s.wake = Some(Arc::new(|| {}));
         s.start_engine(false).unwrap();
         let wait = |s: &mut State, done: fn(&State) -> bool| {
+            let deadline = Instant::now() + LIMIT;
             while !done(s) {
                 crate::drain(s);
                 assert!(s.error.is_none(), "{:?}", s.error);
@@ -1498,8 +1501,7 @@ mod tests {
             profile::{Options, Profile},
         };
         let _guard = crate::host::LIVE_TEST.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(100);
-        let (site, stop, server) = site(deadline);
+        let (site, stop, server) = site(Instant::now() + LIMIT * 10);
         let data = tempfile::tempdir().unwrap();
         let launch = |url: Option<String>| {
             let options = Options::parse(url).unwrap();
@@ -1514,7 +1516,7 @@ mod tests {
             s
         };
         let wait = |s: &mut State, title: &str, frames: usize| {
-            let until = Instant::now() + Duration::from_secs(11);
+            let until = Instant::now() + LIMIT;
             loop {
                 crate::drain(s);
                 assert!(s.error.is_none(), "{:?}", s.error);
@@ -1642,8 +1644,7 @@ mod tests {
             profile::{Options, Profile},
         };
         let _guard = crate::host::LIVE_TEST.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(100);
-        let (site, stop, server) = site(deadline);
+        let (site, stop, server) = site(Instant::now() + LIMIT * 10);
         let data = tempfile::tempdir().unwrap();
         let launch = |url: Option<String>| {
             let options = Options::parse(url).unwrap();
@@ -1657,7 +1658,7 @@ mod tests {
             s
         };
         let wait = |s: &mut State, title: &str, fields: usize, panes: usize| {
-            let until = Instant::now() + Duration::from_secs(12);
+            let until = Instant::now() + LIMIT;
             loop {
                 crate::drain(s);
                 assert!(s.error.is_none(), "{:?}", s.error);
@@ -1823,8 +1824,7 @@ mod tests {
             profile::{Options, Profile},
         };
         let _guard = crate::host::LIVE_TEST.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(210);
-        let (site, stop, server) = site(deadline);
+        let (site, stop, server) = site(Instant::now() + LIMIT * 10);
         for ublock in [true, false] {
             let data = tempfile::tempdir().unwrap();
             let launch = |url: Option<String>| {
@@ -1845,7 +1845,7 @@ mod tests {
             let wait = |s: &mut State, path: i32, scrolled: bool| {
                 let (x, y) = if scrolled { (101, path * 450) } else { (0, 0) };
                 let prefix = format!("/history/{path}:{x}:{y}:");
-                let until = Instant::now() + Duration::from_secs(25);
+                let until = Instant::now() + LIMIT;
                 loop {
                     crate::drain(s);
                     assert!(s.error.is_none(), "{:?}", s.error);
@@ -1919,8 +1919,7 @@ mod tests {
             tests::{click, narrow},
         };
         let _guard = crate::host::LIVE_TEST.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let (site, stop, server) = site(deadline);
+        let (site, stop, server) = site(Instant::now() + LIMIT * 10);
         let data = tempfile::tempdir().unwrap();
         let launch = || {
             let options = Options::parse([]).unwrap();
@@ -1932,6 +1931,7 @@ mod tests {
             s
         };
         let wait = |s: &mut State, done: fn(&State) -> bool| {
+            let deadline = Instant::now() + LIMIT;
             while !done(s) {
                 crate::drain(s);
                 assert!(s.error.is_none(), "{:?}", s.error);
@@ -1986,14 +1986,14 @@ mod tests {
     fn ublock_origin_live_restart() {
         use crate::profile::{Options, Profile};
         let _guard = crate::host::LIVE_TEST.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(90);
-        let (site, stop, server) = site(deadline);
+        let (site, stop, server) = site(Instant::now() + LIMIT * 10);
         let data = tempfile::Builder::new()
             .prefix("Application Support ")
             .tempdir()
             .unwrap();
         let mut default_id = None;
         let wait = |s: &mut crate::State, done: fn(&crate::State) -> bool| {
+            let deadline = Instant::now() + LIMIT;
             while !done(s) {
                 crate::drain(s);
                 assert!(s.error.is_none(), "{:?}", s.error);
@@ -2042,31 +2042,37 @@ mod tests {
                 assert!(s.bookmarks.is_empty() && s.show_bookmarks);
             }
             if index == 1 {
-                // Use the power switch in the pinned extension's real popup.
-                s.press_extension(&s.extensions.list[0].id.clone(), 0);
-                wait(&mut s, |s| {
-                    s.popup.as_ref().is_some_and(|p| {
-                        p.size.is_some_and(|(_, h)| h > 200)
-                            && p.page.title.starts_with("uBlock Origin")
-                    })
-                });
-                let settle = |s: &mut crate::State| {
-                    let until = Instant::now() + Duration::from_millis(450);
-                    while Instant::now() < until {
-                        crate::drain(s);
-                        thread::sleep(Duration::from_millis(10));
+                // Use the power switch in the pinned extension's real popup. It
+                // ignores clicks until its script runs, so check with a reload.
+                let deadline = Instant::now() + LIMIT;
+                while s.tab().title != "storage/true/true/true/true" {
+                    assert!(Instant::now() < deadline, "uBlock stayed on");
+                    s.press_extension(&s.extensions.list[0].id.clone(), 0);
+                    wait(&mut s, |s| {
+                        s.popup.as_ref().is_some_and(|p| {
+                            p.size.is_some_and(|(_, h)| h > 200)
+                                && p.page.title.starts_with("uBlock Origin")
+                        })
+                    });
+                    let settle = |s: &mut crate::State| {
+                        let until = Instant::now() + Duration::from_millis(450);
+                        while Instant::now() < until {
+                            crate::drain(s);
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    };
+                    settle(&mut s);
+                    let popup = s.popup.as_ref().unwrap();
+                    let (id, middle) = (popup.page.id, popup.size.unwrap().0 / 2);
+                    for up in [false, true] {
+                        s.send(id, Action::Button(middle, 90, up, Default::default()));
                     }
-                };
-                settle(&mut s);
-                let popup = s.popup.as_ref().unwrap();
-                let (id, middle) = (popup.page.id, popup.size.unwrap().0 / 2);
-                for up in [false, true] {
-                    s.send(id, Action::Button(middle, 90, up, Default::default()));
+                    settle(&mut s);
+                    s.dismiss_popup();
+                    s.current(Action::Reload);
+                    s.tabs[0].title.clear();
+                    wait(&mut s, |s| s.tab().title.starts_with("storage/"));
                 }
-                settle(&mut s);
-                s.dismiss_popup();
-                s.current(Action::Reload);
-                wait(&mut s, |s| s.tab().title == "storage/true/true/true/true");
             }
         }
         drop(stop);

@@ -113,7 +113,7 @@
 -            handler->OnContextInitialized();
 -          }
 +          NotifyWhenReady(std::move(app),
-+                          base::TimeTicks::Now() + base::Seconds(10));
++                          base::TimeTicks::Now() + base::Seconds(60));
          },
          application_));
    }
