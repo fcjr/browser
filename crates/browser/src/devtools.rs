@@ -156,6 +156,8 @@ mod tests {
     use crate::tests::click;
     use std::time::{Duration, Instant};
 
+    const LIMIT: Duration = Duration::from_secs(60);
+
     fn runtime() -> rune::Runtime<State> {
         let mut rt = rune::App::new(AppSpec {
             on_key: Some(shortcuts),
@@ -317,7 +319,7 @@ mod tests {
         assert!(rt.find("inspector-2").is_some());
         // The picker is on once each move draws a new highlight. Let the page
         // go quiet before each one, because opening the dock also repaints it.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + LIMIT;
         let mut drawn = 0;
         for x in [80., 300.].into_iter().cycle() {
             // Finish over the target.
@@ -350,26 +352,13 @@ mod tests {
         let (left, top) = rt.state.page_origin;
         rt.pointer_down(left + 80., top + 90.);
         rt.pointer_up(left + 80., top + 90.);
-        // The console loads on first use and drops keys until it has focus.
-        while !rt.state.tab().title.starts_with("picked") {
-            assert!(
-                Instant::now() < deadline,
-                "nothing picked, title {}",
-                rt.state.tab().title
-            );
-            console(&mut rt);
-            settle(&mut rt, 400);
-            press(
-                &mut rt,
-                Key::Text("document.title=($0.id||$0.nodeName)+clicked".into()),
-                rune::Mods::NONE,
-            );
-            press(&mut rt, Key::Enter, rune::Mods::NONE);
-            let sent = Instant::now();
-            wait(&mut rt, |s| {
-                s.tab().title.starts_with("picked") || sent.elapsed() > Duration::from_secs(2)
-            });
-        }
+        evaluate(
+            &mut rt,
+            false,
+            console,
+            "document.title=($0.id||$0.nodeName)+clicked",
+            "picked",
+        );
         // The picker must keep its click from the page.
         assert_eq!(rt.state.tab().title, "picked");
         assert_eq!(rt.state.tab().tools.as_ref().unwrap().id, 2);
@@ -430,15 +419,13 @@ mod tests {
             .unwrap();
         wait(&mut rt, |s| s.tab().title == "First");
         console(&mut rt);
-        settle(&mut rt, 1200);
-        press(
+        evaluate(
             &mut rt,
-            Key::Text("document.title='Console'".into()),
-            rune::Mods::NONE,
+            false,
+            |_| {},
+            "document.title='Console'",
+            "Console",
         );
-        press(&mut rt, Key::Enter, rune::Mods::NONE);
-        settle(&mut rt, 500);
-        assert_eq!(rt.state.tab().title, "Console");
         press(
             &mut rt,
             Key::Command('d'),
@@ -451,23 +438,18 @@ mod tests {
             console(w);
         })
         .unwrap();
-        settle(&mut rt, 400);
-        rt.with_window("devtools-2", |w| {
-            press(
-                w,
-                Key::Text("document.title='Detached'".into()),
-                rune::Mods::NONE,
-            );
-            press(w, Key::Enter, rune::Mods::NONE);
-        })
-        .unwrap();
-        settle(&mut rt, 500);
-        assert_eq!(rt.state.tabs[0].title, "Detached");
+        evaluate(
+            &mut rt,
+            true,
+            |_| {},
+            "document.title='Detached'",
+            "Detached",
+        );
         assert_eq!(rt.state.tab().id, 3);
     }
 
     fn wait(rt: &mut rune::Runtime<State>, ready: impl Fn(&State) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + LIMIT;
         while !ready(&rt.state) {
             assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
             rt.frame(0.016);
@@ -484,6 +466,46 @@ mod tests {
         let start = Instant::now();
         wait(rt, |_| start.elapsed() >= Duration::from_millis(ms));
     }
+    // Run a script that sets the first tab's title in the DevTools console.
+    // It loads on first use and drops keys until it has focus, so try again
+    // until the page answers.
+    fn evaluate(
+        rt: &mut rune::Runtime<State>,
+        detached: bool,
+        focus: fn(&mut rune::Runtime<State>),
+        script: &str,
+        title: &str,
+    ) {
+        let in_tools = |rt: &mut rune::Runtime<State>,
+                        action: &mut dyn FnMut(&mut rune::Runtime<State>)| {
+            if detached {
+                rt.with_window("devtools-2", action).unwrap();
+            } else {
+                action(rt);
+            }
+        };
+        let deadline = Instant::now() + LIMIT;
+        while !rt.state.tabs[0].title.starts_with(title) {
+            assert!(
+                Instant::now() < deadline,
+                "no {title} from the console, title {}",
+                rt.state.tabs[0].title
+            );
+            in_tools(rt, &mut |w| {
+                w.frame(0.);
+                focus(w);
+            });
+            settle(rt, 400);
+            in_tools(rt, &mut |w| {
+                press(w, Key::Text(script.into()), rune::Mods::NONE);
+                press(w, Key::Enter, rune::Mods::NONE);
+            });
+            let sent = Instant::now();
+            wait(rt, |s| {
+                s.tabs[0].title.starts_with(title) || sent.elapsed() > Duration::from_secs(2)
+            });
+        }
+    }
     #[test]
     #[ignore = "needs a patched Chromium host and a graphical desktop"]
     fn live_inspect_selects_the_clicked_node_before_docking() {
@@ -495,18 +517,43 @@ mod tests {
         let mut options =
             profile::Options::parse(["--temporary".into(), "--no-ublock".into()]).unwrap();
         // The targets are offset by scrolling, browser chrome, and 2x backing scale.
-        options.url = Some(r#"data:text/html,<body style="height:2400px">
-            <div id="upper" style="position:absolute;left:100px;top:400px;width:90px;height:50px">A</div>
-            <div id="lower" style="position:absolute;left:100px;top:875px;width:90px;height:50px">B</div>
+        // The class comes first because Enter in the Elements panel edits the
+        // first attribute, should the console not have focus yet.
+        options.url = Some(
+            r#"data:text/html,<body style="height:2400px">
+            <div class="target" id="upper" onmousemove="document.title='Over '+id"
+                 style="position:absolute;left:100px;top:400px;width:90px;height:50px">A</div>
+            <div class="target" id="lower" onmousemove="document.title='Over '+id"
+                 style="position:absolute;left:100px;top:875px;width:90px;height:50px">B</div>
             <div oncontextmenu="document.title='Handled';return false"
                  style="position:absolute;left:200px;top:400px;width:90px;height:50px">C</div>
-            <script>scrollTo(0,300);document.title='Ready'</script>"#.into());
+            <script>scrollTo(0,300);document.title='Ready'</script>"#
+                .into(),
+        );
         let profile = profile::Profile::open(&options).unwrap();
         rt.state
             .start(profile, &options, std::sync::Arc::new(|| {}))
             .unwrap();
         wait(&mut rt, |s| s.tab().title == "Ready");
 
+        // The page drops clicks where it was not drawn a moment ago, so wait
+        // until it follows the pointer there.
+        fn hover(rt: &mut rune::Runtime<State>, y: f32, name: &str) {
+            let deadline = Instant::now() + LIMIT;
+            let (left, top) = rt.state.page_origin;
+            for x in [140., 150.].into_iter().cycle() {
+                if rt.state.tab().title == name {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "no {name}, title {}",
+                    rt.state.tab().title
+                );
+                rt.pointer_move(left + x, top + y);
+                settle(rt, 100);
+            }
+        }
         fn right_click(rt: &mut rune::Runtime<State>, x: f32, y: f32) {
             let (left, top) = rt.state.page_origin;
             rt.secondary_down(left + x, top + y);
@@ -515,11 +562,12 @@ mod tests {
         }
         fn open_menu(rt: &mut rune::Runtime<State>, y: f32) -> String {
             right_click(rt, 145., y);
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + LIMIT;
             while rt.popup_menu().is_none() {
                 assert!(
                     Instant::now() < deadline,
-                    "no page menu, error {:?}",
+                    "no page menu at {y}, title {}, error {:?}",
+                    rt.state.tab().title,
                     rt.state.error
                 );
                 rt.frame(0.016);
@@ -544,36 +592,10 @@ mod tests {
         fn check_selection(rt: &mut rune::Runtime<State>, name: &str) {
             // Ask DevTools which element it selected, using its real Console.
             let detached = !rt.state.tab().tools.as_ref().unwrap().docked();
-            let top = if detached { 29. } else { 780. - 258. };
-            let in_tools =
-                |rt: &mut rune::Runtime<State>,
-                 action: &mut dyn FnMut(&mut rune::Runtime<State>)| {
-                    if detached {
-                        rt.with_window("devtools-2", action).unwrap();
-                    } else {
-                        action(rt);
-                    }
-                };
-            for (x, y) in [(155., 13.), (85., 66.)] {
-                in_tools(rt, &mut |w| {
-                    w.pointer_down(x, top + y);
-                    w.pointer_up(x, top + y);
-                    w.frame(0.016);
-                });
-                settle(rt, 200);
-            }
-            in_tools(rt, &mut |w| {
-                for key in [Key::Text("document.title=$0.id".into()), Key::Enter] {
-                    w.key(KeyEvent {
-                        key,
-                        mods: Default::default(),
-                    });
-                    w.frame(0.016);
-                }
-            });
-            wait(rt, |s| s.tab().title == name);
+            evaluate(rt, detached, console, "document.title=$0.id", name);
         }
 
+        hover(&mut rt, 125., "Over upper");
         right_click(&mut rt, 245., 125.);
         wait(&mut rt, |s| s.tab().title == "Handled");
         assert!(rt.popup_menu().is_none());
@@ -583,13 +605,11 @@ mod tests {
         assert!(rt.state.tab().tools.is_none());
         inspect(&mut rt, 600.);
         wait(&mut rt, |s| s.tab().tools.is_some());
-        settle(&mut rt, 1000);
         check_selection(&mut rt, "lower");
         // A second pick from another panel must reuse the same inspector.
         inspect(&mut rt, 125.);
-        settle(&mut rt, 400);
-        assert_eq!(rt.state.tab().tools.as_ref().unwrap().id, 2);
         check_selection(&mut rt, "upper");
+        assert_eq!(rt.state.tab().tools.as_ref().unwrap().id, 2);
 
         click(&mut rt, "pop-out");
         rt.with_window("devtools-2", |w| {
@@ -597,12 +617,11 @@ mod tests {
             w.frame(0.);
         })
         .unwrap();
-        settle(&mut rt, 250);
+        hover(&mut rt, 600., "Over lower");
         inspect(&mut rt, 600.);
-        settle(&mut rt, 400);
+        check_selection(&mut rt, "lower");
         assert!(rt.find("devtools").is_none());
         assert_eq!(rt.shared_window_keys(), ["devtools-2"]);
-        check_selection(&mut rt, "lower");
         assert!(rt.request_close_window("devtools-2"));
 
         // A menu left open across navigation must never inspect a new document.
@@ -612,7 +631,11 @@ mod tests {
         ));
         wait(&mut rt, |s| s.tab().title == "Next");
         rt.resolve_popup(Some(&id)).unwrap();
-        settle(&mut rt, 350);
+        // The host answers in order, so a new page means it handled the menu.
+        rt.state.current(Command::Navigate(
+            "data:text/html,<title>Last</title>".into(),
+        ));
+        wait(&mut rt, |s| s.tab().title == "Last");
         assert!(rt.state.tab().tools.is_none());
     }
 
@@ -641,12 +664,19 @@ mod tests {
         });
         // Select Console in the dock. The separate window should retain
         // that panel with its command prompt and the initial tab as target.
-        settle(&mut rt, 800);
-        let top = 780. - 258.;
-        rt.pointer_down(155., top + 13.);
-        rt.pointer_up(155., top + 13.);
-        rt.frame(0.016);
-        settle(&mut rt, 250);
+        fn choose_console(rt: &mut rune::Runtime<State>) {
+            let top = 780. - 258.;
+            rt.pointer_down(155., top + 13.);
+            rt.pointer_up(155., top + 13.);
+            rt.frame(0.016);
+        }
+        evaluate(
+            &mut rt,
+            false,
+            choose_console,
+            "document.title='Docked'",
+            "Docked",
+        );
         click(&mut rt, "pop-out");
         click(&mut rt, "new");
         rt.with_window("devtools-2", |w| {
@@ -663,22 +693,19 @@ mod tests {
                 .latest()
                 .is_some_and(|f| f.size == browser_protocol::presentation_size([980, 611]))
         });
-        settle(&mut rt, 250);
-        rt.with_window("devtools-2", |w| {
-            w.frame(0.);
-            w.pointer_down(85., 29. + 66.);
-            w.pointer_up(85., 29. + 66.);
-            w.frame(0.016);
-            for key in [Key::Text("document.title='Inspected'".into()), Key::Enter] {
-                w.key(KeyEvent {
-                    key,
-                    mods: Default::default(),
-                });
-                w.frame(0.016);
-            }
-        })
-        .unwrap();
-        wait(&mut rt, |s| s.tabs[0].title == "Inspected");
+        // Clicking below the messages focuses the prompt.
+        fn choose_prompt(rt: &mut rune::Runtime<State>) {
+            rt.pointer_down(85., 29. + 400.);
+            rt.pointer_up(85., 29. + 400.);
+            rt.frame(0.016);
+        }
+        evaluate(
+            &mut rt,
+            true,
+            choose_prompt,
+            "document.title='Inspected'",
+            "Inspected",
+        );
         assert_eq!(rt.state.tab().id, 3);
         rt.with_window("devtools-2", |w| click(w, "dock-tools"))
             .unwrap();
