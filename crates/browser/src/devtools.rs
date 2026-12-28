@@ -294,9 +294,15 @@ mod tests {
         let mut rt = runtime();
         let mut options =
             profile::Options::parse(["--temporary".into(), "--no-ublock".into()]).unwrap();
-        options.url = Some(r#"data:text/html,<title>Ready</title>
-            <button id="picked" style="position:absolute;left:40px;top:40px;width:180px;height:120px"
-              onclick="document.title='clicked'">Target</button>"#.into());
+        // Nothing here repaints on hover, so only the picker's highlight can.
+        // The class comes first because Enter in the Elements panel edits the
+        // first attribute, should the console not have focus yet.
+        options.url = Some(
+            r#"data:text/html,<title>Ready</title><script>var clicked = ''</script>
+            <div class="target" id="picked" onclick="clicked = ' and clicked'"
+              style="position:absolute;left:40px;top:40px;width:180px;height:120px">Target</div>"#
+                .into(),
+        );
         let profile = profile::Profile::open(&options).unwrap();
         rt.state
             .start(profile, &options, std::sync::Arc::new(|| {}))
@@ -309,27 +315,62 @@ mod tests {
             rune::Mods::CMD | rune::Mods::SHIFT,
         );
         assert!(rt.find("inspector-2").is_some());
-        settle(&mut rt, 1100);
+        // The picker is on once each move draws a new highlight. Let the page
+        // go quiet before each one, because opening the dock also repaints it.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut drawn = 0;
+        for x in [80., 300.].into_iter().cycle() {
+            // Finish over the target.
+            if drawn >= 4 && x == 300. {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the picker never started");
+            let (left, top) = rt.state.page_origin;
+            let frame = |s: &State| s.tab().surface.latest().map(|f| f.id);
+            let mut before = frame(&rt.state);
+            let mut quiet = Instant::now();
+            while quiet.elapsed() < Duration::from_millis(250) {
+                settle(&mut rt, 10);
+                if frame(&rt.state) != before {
+                    before = frame(&rt.state);
+                    quiet = Instant::now();
+                }
+            }
+            rt.pointer_move(left + x, top + 90.);
+            let sent = Instant::now();
+            wait(&mut rt, |s| {
+                frame(s) != before || sent.elapsed() > Duration::from_secs(1)
+            });
+            drawn = if frame(&rt.state) == before {
+                0
+            } else {
+                drawn + 1
+            };
+        }
         let (left, top) = rt.state.page_origin;
-        rt.pointer_move(left + 80., top + 90.);
-        settle(&mut rt, 150);
         rt.pointer_down(left + 80., top + 90.);
         rt.pointer_up(left + 80., top + 90.);
-        settle(&mut rt, 350);
-        assert_eq!(
-            rt.state.tab().title,
-            "Ready",
-            "picker failed to intercept click"
-        );
-        console(&mut rt);
-        settle(&mut rt, 400);
-        press(
-            &mut rt,
-            Key::Text("document.title=$0.id".into()),
-            rune::Mods::NONE,
-        );
-        press(&mut rt, Key::Enter, rune::Mods::NONE);
-        settle(&mut rt, 600);
+        // The console loads on first use and drops keys until it has focus.
+        while !rt.state.tab().title.starts_with("picked") {
+            assert!(
+                Instant::now() < deadline,
+                "nothing picked, title {}",
+                rt.state.tab().title
+            );
+            console(&mut rt);
+            settle(&mut rt, 400);
+            press(
+                &mut rt,
+                Key::Text("document.title=($0.id||$0.nodeName)+clicked".into()),
+                rune::Mods::NONE,
+            );
+            press(&mut rt, Key::Enter, rune::Mods::NONE);
+            let sent = Instant::now();
+            wait(&mut rt, |s| {
+                s.tab().title.starts_with("picked") || sent.elapsed() > Duration::from_secs(2)
+            });
+        }
+        // The picker must keep its click from the page.
         assert_eq!(rt.state.tab().title, "picked");
         assert_eq!(rt.state.tab().tools.as_ref().unwrap().id, 2);
     }
